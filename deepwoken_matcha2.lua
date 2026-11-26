@@ -258,6 +258,7 @@ local COL = {
     artifact = Color3.fromRGB(80, 200, 255),
     chest    = Color3.fromRGB(255, 200, 40),
     npcesp   = Color3.fromRGB(255, 225, 130),
+    event    = Color3.fromRGB(255, 90, 220),
     ingred   = Color3.fromRGB(120, 255, 160),
     box      = Color3.fromRGB(90, 90, 110),
     parry    = Color3.fromRGB(60, 230, 90),
@@ -463,8 +464,8 @@ local function readSettings()
     cfg.espdist   = math.max(cfg.playerdist, cfg.mobdist)
     -- new id on purpose: old configs saved smoothing ON, which made the ESP
     -- trail behind targets. It now starts OFF = drawn where they really are.
-    cfg.smooth    = V("dw_smooth2", false)
-    cfg.smoothAmt = V("dw_smoothamt", 12)
+    cfg.smooth    = V("dw_smooth3", true)    -- v32: on by default (new id so old configs start smooth)
+    cfg.smoothAmt = V("dw_smoothamt2", 22)   -- fast easing: smooth, barely any lag
     cfg.objdist   = V("dw_objdist", 1500)
     cfg.artdist   = V("dw_artdist", 20000)
     cfg.artalert  = V("dw_artalert", true)
@@ -489,6 +490,13 @@ local function readSettings()
     cfg.bigwarn   = V("dw_bigwarn", true)
     CYBER.on      = V("dw_cyber", true) and true or false
     cfg.boxes     = V("dw_boxes", false)
+    cfg.stackLabels = V("dw_stacklabels", false)  -- v34: off = labels never hop around
+    cfg.espFps    = V("dw_espfps", 60)            -- v34: ESP redraw cap (144 = every frame)
+    cfg.event     = V("dw_eventesp", true)        -- v34: world / sea event ESP
+    cfg.eventNew  = V("dw_eventnew", true)        -- v34: flag new unknown things in the world
+    cfg.eventAlert = V("dw_eventalert", true)
+    cfg.nearbyCircle = V("dw_nearbycircle", true)   -- nearby players as a round radar
+    cfg.radarSize = V("dw_radarsize", 110)
     cfg.showHpNum = V("dw_showhpnum", false)
     cfg.hpPctOnly = V("dw_hppctonly", false)   -- just "92%", no bar / numbers
     cfg.nofall    = V("dw_nofall", false)
@@ -504,6 +512,18 @@ local function readSettings()
     cfg.boatOn    = V("dw_boat", false)
     cfg.boatMult  = V("dw_boatmult", 20)   -- x0.1
     cfg.boatKey   = V("dw_boatkey", "")
+    cfg.apOn      = V("dw_ap", false)
+    cfg.apKey     = V("dw_apkey", "")
+    cfg.apPing    = V("dw_apping", 0)      -- ms earlier (your ping)
+    cfg.apDist    = V("dw_apdist", 30)
+    cfg.apMobs    = V("dw_apmobs", true)
+    cfg.apDodge   = V("dw_apdodge", true)
+    cfg.apBlock   = V("dw_apblock", true)
+    cfg.nc2       = V("dw_nc2", false)
+    cfg.nc2Key    = V("dw_nc2key", "")
+    cfg.nc2Fly    = V("dw_nc2fly", false)
+    cfg.nc2Speed  = V("dw_nc2speed", 25)
+    cfg.apMem     = V("dw_apmem", false)
     cfg.exphp     = V("dw_exphp", false)
     cfg.friends   = V("dw_friends", "")
     cfg.exphpms   = V("dw_exphpms", 250)
@@ -532,7 +552,7 @@ local function readSettings()
     cfg.talNotify = V("dw_talentnotify", true)
     cfg.cardYoff  = V("dw_cardyoff", 36)
     cfg.talKey    = V("dw_talhlkey", "")
-    cfg.status    = V("dw_status", true)
+    cfg.status    = V("dw_status2", false)   -- v32: top status line off by default
     cfg.noclip    = V("dw_noclip", false)
     cfg.ncspeed   = V("dw_ncspeed", 30)
     cfg.ncaccel   = V("dw_ncaccel", 10)
@@ -540,10 +560,11 @@ local function readSettings()
     cfg.ncblinkkey = V("dw_ncblinkkey", 1)
     cfg.ncblinkcd = V("dw_ncblinkcd", 30)
     cfg.nckey     = V("dw_nckey", 0)
-    cfg.lowimpact = false
+    -- Performance mode (was hard-coded off): fewer labels, slower scans,
+    -- ESP moved every other frame. More FPS, slightly less smooth.
+    cfg.lowimpact = V("dw_perf", false)
     if cfg.lowimpact then
         cfg.maxdraw = math.min(cfg.maxdraw, 15)
-        cfg.smooth = false
     end
 end
 
@@ -551,7 +572,17 @@ end
 -- ENTITY ESP DRAWINGS
 -------------------------------
 
+-- v34: drawings are recycled. Mobs stream in and out all the time and every
+-- one used to create + delete 9 drawings; that churn is what made Matcha
+-- stutter and sometimes crash. Now a freed set goes back here and is reused.
+local DPOOL = {}
 local function makeDrawings(e)
+    local pooled = table.remove(DPOOL)
+    if pooled then
+        pooled.last, pooled.shown, pooled.boxShown = {}, false, false
+        e.d = pooled
+        return
+    end
     e.d = {
         name  = newText(13, Color3.fromRGB(235, 235, 235), true),
         info  = newText(12, Color3.fromRGB(200, 200, 200), true),
@@ -593,10 +624,20 @@ end
 local function freeDrawings(e)
     local d = e.d
     if not d then return end
-    kill(d.name); kill(d.info); kill(d.barBg); kill(d.bar)
-    for i = 1, 4 do kill(d.lines[i]) end
-    kill(d.box)
     e.d = nil
+    pcall(function()
+        d.name.Visible = false; d.info.Visible = false
+        hideBar(d)
+        d.box.Visible = false
+    end)
+    d.shown, d.boxShown = false, false
+    if #DPOOL < 80 then
+        table.insert(DPOOL, d)
+    else
+        kill(d.name); kill(d.info); kill(d.barBg); kill(d.bar)
+        for i = 1, 4 do kill(d.lines[i]) end
+        kill(d.box)
+    end
 end
 
 -------------------------------
@@ -690,8 +731,12 @@ local function refreshEntities()
         if processed % 15 == 0 then wait() end
         local mname = model.Name
         if mname and mname ~= LocalPlayer.Name then
+            local addr = nil
+            pcall(function() addr = model.Address end)
             local key = mname
-            if usedKeys[key] then
+            if type(addr) == "number" and addr > 0 then
+                key = "@" .. addr
+            elseif usedKeys[key] then
                 usedKeys[key] = usedKeys[key] + 1
                 key = mname .. "#" .. usedKeys[key]
             else
@@ -801,7 +846,7 @@ local function refreshEntities()
             if player and e.dist then
                 if e.dist <= cfg.proxdist then
                     table.insert(nearby, { name = mname, char = e.charName, dist = e.dist,
-                                           role = e.role, pct = e.pct })
+                                           role = e.role, pct = e.pct, ent = e })
                     if cfg.prox and not proxAlerted[mname] then
                         proxAlerted[mname] = true
                         local who = e.charName and (mname .. " (" .. e.charName .. ")") or mname
@@ -857,6 +902,31 @@ local OBJ_STYLE = {
     BellMeteor  = { label = "Meteor",   color = Color3.fromRGB(255, 80, 200), size = 13, flag = "misc" },
     EventFeatherRef = { label = "Owl Feather", color = Color3.fromRGB(255, 255, 160), size = 12, flag = "misc" },
 }
+
+-------------------------------
+-- v34: WORLD / SEA EVENT ESP
+-- Known event objects (same names Project Rain uses), plus an "event finder":
+-- anything NEW that appears at the top of workspace after you load in is
+-- labelled "EVENT?" with its name, so sea events we don't know yet still show.
+-- Event Scan writes dw_events.txt with every new name so it can be added here.
+-------------------------------
+local EV = {
+    style = {
+        BellMeteor = "Bell Meteor", EventFeatherRef = "Owl Feather (event)",
+        MinistryCacheIndicator = "Ministry Cache", DepthsWhirlpool = "Whirlpool",
+        ExplodeCrate = "Explosive Crate", JettyPost = "Jetty Post (ship spawn)",
+    },
+    color = Color3.fromRGB(255, 90, 220),
+    base = nil,        -- names at the top of workspace when the script started
+    alerts = {},
+    ignore = { Live = true, Thrown = true, NPCs = true, Camera = true, Terrain = true,
+        Destructibles = true, Ingredients = true, Mechanisms = true, Shops = true },
+}
+function EV.alert(label)
+    if not cfg.eventAlert or EV.alerts[label] then return end
+    EV.alerts[label] = true
+    pcall(function() notify(label .. " spawned", "WORLD EVENT", 8) end)
+end
 
 -- v24: Matcha doesn't answer IsA / FindFirstChildWhichIsA, so a model like
 -- BigArtifact (Model > BigArtifact > Meshes) never got a part to put the
@@ -922,7 +992,7 @@ local function refreshObjects()
     objNameCount = {}
 
     local thrown = workspace:FindFirstChild("Thrown")
-    if thrown and (cfg.artifact or cfg.chest or cfg.misc) then
+    if thrown and (cfg.artifact or cfg.chest or cfg.misc or cfg.event) then
         local scanned = 0
         for _, obj in ipairs(thrown:GetChildren()) do
             scanned = scanned + 1
@@ -934,6 +1004,11 @@ local function refreshObjects()
                 if n ~= "BigArtifact" or #obj:GetChildren() > 0 then
                     addObject(found, obj, style.label, style.color, style.size, style.flag)
                 end
+            end
+            local ev = cfg.event and EV.style[n]
+            if ev then
+                addObject(found, obj, ev, EV.color, 13, "event")
+                if objectsPrimed then EV.alert(ev) end
             end
         end
     end
@@ -959,6 +1034,37 @@ local function refreshObjects()
             if obj.Name == "BigArtifact" then
                 local s = OBJ_STYLE.BigArtifact
                 addObject(found, obj, s.label, s.color, s.size, s.flag)
+            end
+        end
+    end
+
+    -- v34: world / sea events at the top of workspace (+ jetty posts)
+    if cfg.event then
+        local top = {}
+        pcall(function() top = workspace:GetChildren() end)
+        local first = EV.base == nil
+        if first then EV.base = {} end
+        for _, obj in ipairs(top) do
+            local n = obj.Name
+            if n then
+                if first then
+                    EV.base[n] = true
+                end
+                local ev = EV.style[n]
+                if ev then
+                    addObject(found, obj, ev, EV.color, 13, "event")
+                    if not first then EV.alert(ev) end
+                elseif cfg.eventNew and not first and not EV.base[n] and not EV.ignore[n]
+                    and not Players:FindFirstChild(n) and n ~= "BigArtifact" then
+                    addObject(found, obj, "EVENT? " .. n, EV.color, 13, "event")
+                    EV.alert("EVENT? " .. n)
+                end
+            end
+        end
+        local mech = workspace:FindFirstChild("Mechanisms")
+        if mech then
+            for _, obj in ipairs(mech:GetChildren()) do
+                if obj.Name == "JettyPost" then addObject(found, obj, EV.style.JettyPost, EV.color, 12, "event") end
             end
         end
     end
@@ -1053,6 +1159,36 @@ local function refreshObjects()
     objectsPrimed = cfg.artifact and true or false
 end
 
+
+-------------------------------
+-- v34: EVENT SCAN - what's new in the world since you loaded in
+-------------------------------
+function EV.scan()
+    local out = { "DW event scan " .. os.date("%H:%M:%S") }
+    local myPos = getMyPos()
+    local top = {}
+    pcall(function() top = workspace:GetChildren() end)
+    table.insert(out, "-- new at the top of workspace (not there when the script started):")
+    for _, obj in ipairs(top) do
+        local n = obj.Name
+        if n and EV.base and not EV.base[n] then
+            local p = nil
+            pcall(function() local part = objPart(obj); p = part and part.Position end)
+            local cls = "?"
+            pcall(function() cls = obj.ClassName end)
+            table.insert(out, string.format("%s (%s)%s", n, cls, (p and myPos) and ("  " .. math.floor((p - myPos).Magnitude) .. "m") or ""))
+        end
+    end
+    table.insert(out, "-- workspace.Thrown names:")
+    local th = workspace:FindFirstChild("Thrown")
+    local counts = {}
+    if th then for _, c in ipairs(th:GetChildren()) do local n = c.Name or "?"; counts[n] = (counts[n] or 0) + 1 end end
+    for n, c in pairs(counts) do table.insert(out, n .. " x" .. c) end
+    pcall(function() writefile("dw_events.txt", table.concat(out, "\n")) end)
+    for _, l in ipairs(out) do print("[DW events] " .. l) end
+    pcall(function() notify("Wrote dw_events.txt (" .. (#out - 3) .. " lines)", "Event Scan", 5) end)
+end
+
 -------------------------------
 -- NEARBY BOX (right side) + STAFF WARNING
 -------------------------------
@@ -1127,6 +1263,7 @@ local function updateBox()
         hideBox()
         return
     end
+    if cfg.nearbyCircle then hideBox() return end   -- the radar draws itself every frame
     if not box then makeBox() end
 
     local x = camInfo.vx - BOX_W - 20
@@ -1246,6 +1383,7 @@ local UP = Vector3.new(0, 1, 0)
 -- ("[829n][833m] mudskipper..."). Each new label moves up until it's clear.
 local LABELS = {}
 local function placeLabel(cx, y, w, h)
+    if not cfg.stackLabels then return y end
     for _ = 1, 8 do
         local hit = false
         for _, p in ipairs(LABELS) do
@@ -1260,16 +1398,22 @@ local function placeLabel(cx, y, w, h)
     return y
 end
 
-local function renderEntity(e, myPos)
-    logStep("R5 first ESP drawn", true)
+-- v31: phase 1 of a frame. Reads every target's position and projects it in
+-- one tight pass, before any drawing is touched. Matcha runs outside the game,
+-- so the camera can move WHILE we work through a long list; reading a target,
+-- then drawing it, then reading the next one meant later labels used a newer
+-- camera than earlier ones = jitter when turning. Now all of them see the
+-- same camera.
+local function readPosition(p) return p.Position end
+local function prepEntity(e)
+    e.pre = nil
     local anchor = e.anchor
-    if not anchor then hideDrawings(e) return false end
+    if not anchor then return end
 
-    local ok, pos = pcall(function() return anchor.Position end)
+    local ok, pos = pcall(readPosition, anchor)
     if not ok or not pos then
         e.anchor = nil
-        hideDrawings(e)
-        return false
+        return
     end
 
     -- Default: draw exactly where the target is, like Matcha's own ESP.
@@ -1293,7 +1437,23 @@ local function renderEntity(e, myPos)
     -- Project the top of the head and the feet so everything is sized to the
     -- character on screen (the bar can never be taller than the character).
     local headPos, onHead = WorldToScreen(pos + UP * 2.6)
-    local feetPos, onFeet = WorldToScreen(pos - UP * 3)
+    -- v34: the feet are only needed for the box / HP bar. Skipping that second
+    -- projection halves the work per target when you only show labels.
+    local needFeet = cfg.boxes or (cfg.showHp and not cfg.hpPctOnly and (e.dist or 1e9) <= cfg.barDist + 50)
+    local feetPos, onFeet = headPos, onHead
+    if needFeet then feetPos, onFeet = WorldToScreen(pos - UP * 3) end
+    local pre = e.pre2 or {}
+    pre[1], pre[2], pre[3], pre[4], pre[5] = pos, headPos, onHead, feetPos, onFeet
+    e.pre2 = pre
+    e.pre = pre
+end
+
+-- phase 2: drawing only, from what prepEntity measured
+local function renderEntity(e, myPos)
+    logStep("R5 first ESP drawn", true)
+    local pre = e.pre
+    if not pre then hideDrawings(e) return false end
+    local pos, headPos, onHead, feetPos, onFeet = pre[1], pre[2], pre[3], pre[4], pre[5]
     if not onHead and not onFeet then hideDrawings(e) return false end
     if not onHead then headPos = feetPos end
     if not onFeet then feetPos = headPos end
@@ -1357,7 +1517,7 @@ local function renderEntity(e, myPos)
     end
 
     -- Optional outline box (one drawing, theme on, off by default)
-    if cyber and cfg.boxes == true and charH >= 10 then
+    if cfg.boxes == true and charH >= 10 then   -- v32: works with any theme
         local w = math.floor(charH * 0.55 + 0.5)
         local bx, by, bh = math.floor(cx - w / 2 + 0.5), math.floor(top + 0.5), math.floor(charH + 0.5)
         if last.bx ~= bx or last.by ~= by or last.bw ~= w or last.bh ~= bh then
@@ -1457,10 +1617,11 @@ local function renderObject(o, myPos)
         txt = o.label .. (dist and (" [" .. math.floor(dist) .. "m]") or "")
     end
     if o.lastText ~= txt then o.text.Text = txt; o.lastText = txt end
-    o.text.Color = (CYBER.on and OBJ_CYBER[o.flag]) or COL[o.flag] or o.color
-    o.text.Position = screen
-    o.text.Visible = true
-    o.shown = true
+    local col = (CYBER.on and OBJ_CYBER[o.flag]) or COL[o.flag] or o.color
+    if o.lastCol ~= col then o.text.Color = col; o.lastCol = col end
+    local sx, sy = math.floor(screen.X + 0.5), math.floor(screen.Y + 0.5)
+    if o.lx ~= sx or o.ly ~= sy then o.text.Position = Vector2.new(sx, sy); o.lx, o.ly = sx, sy end
+    if not o.shown then o.text.Visible = true; o.shown = true end
     return true
 end
 
@@ -1480,12 +1641,13 @@ local function renderFrame()
     for _, e in pairs(entities) do
         if e.want then
             table.insert(list, e)
-        elseif e.d and e.d.shown then
-            hideDrawings(e)
+        elseif e.d then
+            freeDrawings(e)   -- v34: back to the pool, caps live drawings at "Max drawn"
         end
     end
     table.sort(list, function(a, b) return (a.dist or 1e9) < (b.dist or 1e9) end)
     local drawn = 0
+    for _, e in ipairs(list) do pcall(prepEntity, e) end   -- measure everyone first
     for _, e in ipairs(list) do
         if renderEntity(e, myPos) then drawn = drawn + 1 end
     end
@@ -2297,9 +2459,121 @@ end)
 
 -- Render: every frame. Prefer RenderStepped (smoothest), fall back to a loop.
 local frameCount = 0
+
+-------------------------------
+-- NEARBY RADAR (circle) - replaces the nearby box when "Circle" is picked.
+-- You're the centre, the top of the circle is where your camera faces.
+-- Each nearby player is a dot with just their name and HP.
+-- Positions are read every frame, so dots glide instead of jumping.
+-------------------------------
+local RADAR = {}
+do
+    local SEG, MAXP = 40, 12
+    local d = nil
+
+    local function make()
+        d = { ring = {}, dots = {}, labels = {} }
+        local okC, circ = pcall(function() return Drawing.new("Circle") end)
+        if okC and circ then
+            d.circle = circ
+            pcall(function() circ.Filled = false; circ.Thickness = 1.5; circ.NumSides = 48; circ.ZIndex = 5 end)
+            local okB, bg = pcall(function() return Drawing.new("Circle") end)
+            if okB and bg then
+                d.bg = bg
+                pcall(function() bg.Filled = true; bg.Transparency = 0.35; bg.NumSides = 48; bg.ZIndex = 4 end)
+            end
+        else
+            for i = 1, SEG do d.ring[i] = newLine(Color3.fromRGB(0, 229, 255)) end
+        end
+        d.me = newSquare(Color3.fromRGB(255, 255, 255), true, 7)
+        d.title = newText(12, Color3.fromRGB(222, 230, 240), true)
+        for i = 1, MAXP do
+            d.dots[i] = newSquare(Color3.fromRGB(255, 255, 255), true, 6)
+            d.labels[i] = newText(12, Color3.fromRGB(235, 235, 235), true)
+        end
+    end
+
+    local function hide()
+        if not d then return end
+        for _, l in ipairs(d.ring) do l.Visible = false end
+        if d.circle then d.circle.Visible = false end
+        if d.bg then d.bg.Visible = false end
+        d.me.Visible = false
+        d.title.Visible = false
+        for i = 1, MAXP do d.dots[i].Visible = false; d.labels[i].Visible = false end
+    end
+    RADAR.hide = hide
+
+    function RADAR.frame()
+        if not (cfg.nearby and cfg.nearbyCircle) then hide(); return end
+        if not d then make() end
+        local R = clamp(tonumber(cfg.radarSize) or 110, 60, 220)
+        local cx, cy = camInfo.vx - R - 30, 220 + R
+        local ringCol = (cfg.mods and #staffList > 0) and (CYBER.on and CYBER.pink or C_RED) or (CYBER.on and CYBER.cyan or Color3.fromRGB(200, 200, 200))
+        if d.circle then
+            d.circle.Position = Vector2.new(cx, cy); d.circle.Radius = R; d.circle.Color = ringCol; d.circle.Visible = true
+            if d.bg then d.bg.Position = Vector2.new(cx, cy); d.bg.Radius = R; d.bg.Color = Color3.fromRGB(8, 12, 20); d.bg.Visible = true end
+        else
+            for i = 1, SEG do
+                local a1, a2 = (i - 1) / SEG * math.pi * 2, i / SEG * math.pi * 2
+                local l = d.ring[i]
+                l.From = Vector2.new(cx + math.cos(a1) * R, cy + math.sin(a1) * R)
+                l.To = Vector2.new(cx + math.cos(a2) * R, cy + math.sin(a2) * R)
+                l.Color = ringCol
+                l.Visible = true
+            end
+        end
+        d.me.Position = Vector2.new(cx - 3, cy - 3); d.me.Size = Vector2.new(6, 6); d.me.Visible = true
+        d.title.Text = string.format("NEARBY %d  //  %dm", #nearbyList, cfg.proxdist or 0)
+        d.title.Position = Vector2.new(cx, cy - R - 18); d.title.Visible = true
+
+        -- camera-relative axes: up on the radar = where you're looking
+        local myPos = getMyPos()
+        local fx, fz = 0, -1
+        pcall(function()
+            local lv = workspace.CurrentCamera.CFrame.LookVector
+            local l = math.sqrt(lv.X * lv.X + lv.Z * lv.Z)
+            if l > 0.01 then fx, fz = lv.X / l, lv.Z / l end
+        end)
+        local rx, rz = -fz, fx
+        local scale = R / math.max(tonumber(cfg.proxdist) or 1000, 1)
+        local used = 0
+        if myPos then
+            for _, n in ipairs(nearbyList) do
+                if used >= MAXP then break end
+                local p = nil
+                pcall(function() p = n.ent.anchor.Position end)
+                if p then
+                    used = used + 1
+                    local dx, dz = p.X - myPos.X, p.Z - myPos.Z
+                    local sx, sy = (dx * rx + dz * rz) * scale, -(dx * fx + dz * fz) * scale
+                    local len = math.sqrt(sx * sx + sy * sy)
+                    if len > R - 4 then sx, sy = sx / len * (R - 4), sy / len * (R - 4) end
+                    local px, py = math.floor(cx + sx + 0.5), math.floor(cy + sy + 0.5)
+                    local col = n.role and (CYBER.on and CYBER.pink or C_RED) or (n.pct and hpColor(n.pct) or Color3.fromRGB(255, 255, 255))
+                    local dot = d.dots[used]
+                    dot.Position = Vector2.new(px - 3, py - 3); dot.Size = Vector2.new(6, 6); dot.Color = col; dot.Visible = true
+                    local lab = d.labels[used]
+                    lab.Text = n.name .. (n.pct and ("  " .. math.floor(n.pct * 100 + 0.5) .. "%") or "")
+                    lab.Color = col
+                    lab.Position = Vector2.new(px, py + 5)
+                    lab.Visible = true
+                end
+            end
+        end
+        for i = used + 1, MAXP do d.dots[i].Visible = false; d.labels[i].Visible = false end
+    end
+end
+
+local ESP_LAST = 0
 local function onFrame()
+    pcall(RADAR.frame)
     -- Low Impact: move ESP every other frame (parry bar stays every frame)
-    if not (cfg.lowimpact and frameCount % 2 == 1) then
+    local cap = tonumber(cfg.espFps) or 60
+    if cfg.lowimpact then cap = math.min(cap, 30) end
+    local nowR = tick()
+    if cap >= 144 or nowR - (ESP_LAST or 0) >= 1 / cap - 0.002 then
+        ESP_LAST = nowR
         local ok, err = pcall(renderFrame)
         if not ok then lastErr = tostring(err); report("render", err) end
     end
@@ -3928,6 +4202,1430 @@ do
     end)
 end
 
+
+-------------------------------
+-- AUTO PARRY
+-- Timings: your truth.txt (Lycoris format), 555 attacks with fixed timings.
+-- Watches the animations of everyone near you; when a known attack starts,
+-- it presses F (parry) / Q (dodge) / holds F (block) at the right moment.
+-- Needs Matcha to read GetPlayingAnimationTracks - "AP Test" checks that.
+-------------------------------
+local AP = { status = "Off", T = {
+    ["8378263543"]={"FireEruption",64,{{"P",380,41},{"P",1150,41}}},
+    ["76185225375967"]={"BloodtideRitualStart",129,{{"P",275,102}}},
+    ["71282727175994"]={"PyreKeeperCritCrouch",96,{{"P",280,16}}},
+    ["111024000122473"]={"StoneKnightPunch",96,{{"D",900,72}}},
+    ["7005236296"]={"CrazyDagger",96,{{"P",480,40}}},
+    ["135226142279222"]={"1Inferno2",43,{{"P",400,16}}},
+    ["106034159367447"]={"BloodtideRitualEnd",118,{{"P",870,72}}},
+    ["15420044707"]={"KaritaLeap",118,{{"P",300,23}}},
+    ["126513657913280"]={"RosenJumpCrit",107,{{"P",500,20}}},
+    ["80723899174789"]={"RatKingSpinStart",150,{{"P",640,31}}},
+    ["11493923277"]={"Scythe_2",161,{{"P",500,10}}},
+    ["5778357994"]={"FlameRepulsion",96,{{"P",100,51}}},
+    ["75119009295288"]={"OwlPrimeSwipe",107,{{"D",700,32}}},
+    ["92562352733890"]={"UntrainedFistCrit",161,{{"P",400,25}}},
+    ["17481296528"]={"SaintShadow",193,{{"P",300,25}}},
+    ["7830946229"]={"ShotelCrit",53,{{"P",430,14}}},
+    ["11862841821"]={"ContractorWhip",96,{{"P",400,25}}},
+    ["13199310081"]={"CryptCrit",64,{{"P",500,40}}},
+    ["6922103707"]={"SquibboAxeKick",107,{{"P",350,33}}},
+    ["18967392881"]={"ENMITYAXETHROW",840,{{"D",660,300}}},
+    ["86466909898596"]={"2_GenericStaff2",64,{{"P",533,16}}},
+    ["12138863931"]={"MaliceM1_4",43,{{"P",330,18}}},
+    ["6675698010"]={"2_GenericGreatsword1",64,{{"P",533,16}}},
+    ["17293783110"]={"KrulianKnifeCrit",75,{{"P",350,20}}},
+    ["13799693320"]={"SquidwardSlash3",43,{{"P",250,15}}},
+    ["7626771915"]={"1_GenericSpear1",64,{{"P",533,16}}},
+    ["18592050844"]={"Rupture2",43,{{"P",400,14}}},
+    ["131597866888761"]={"ENMITYEXECUTE",344,{{"D",800,104}}},
+    ["9470822568"]={"ShadeBringer2",53,{{"P",180,36}}},
+    ["18322559443"]={"KyrswynterCrit",86,{{"P",500,28}}},
+    ["7600160919"]={"1_GenericSword1",64,{{"P",600,16}}},
+    ["73703637156475"]={"KaritaLeapp",118,{{"P",400,38}}},
+    ["10976633163"]={"BeastBurrow",183,{{"P",950,25}}},
+    ["118932415770119"]={"TitusVault",215,{{"D",1450,60}}},
+    ["9681472252"]={"BoneBoyLeapAttack",64,{{"J",600,43}}},
+    ["9209255758"]={"WhalingCrit",53,{{"P",430,11}}},
+    ["15310909825"]={"IceFissure",118,{{"P",500,65}}},
+    ["117160121128317"]={"GreatMaulCrit",75,{{"P",350,18},{"P",2000,18},{"P",950,18}}},
+    ["6428514850"]={"DeepSpiderRightSwing",107,{{"P",500,40}}},
+    ["10695391139"]={"BrachialSpear",86,{{"P",1070,71}}},
+    ["139374497695456"]={"SquidwardTriple",75,{{"P",300,15},{"P",1780,40},{"P",800,15}}},
+    ["5067105317"]={"1_GenericGreatAxe3",64,{{"P",533,16}}},
+    ["89507864905366"]={"TitusWarCry",193,{{"P",700,71}}},
+    ["9544205634"]={"BounderCharge",193,{{"D",0,0}}},
+    ["17134046321"]={"PyreKeeperCritSliding",75,{{"P",330,24}}},
+    ["125807467678893"]={"ToonsCrit2",64,{{"P",300,16}}},
+    ["11493924588"]={"ScytheRunning",70,{{"P",350,13}}},
+    ["102871290576312"]={"HiddenBlade",43,{{"P",350,15}}},
+    ["10904625331"]={"LightningHb",183,{{"P",450,40}}},
+    ["15118919161"]={"LFTCrit4",64,{{"P",400,31}}},
+    ["18592047703"]={"Rupture",64,{{"P",400,14}}},
+    ["18742913661"]={"TableFlip",75,{{"P",500,19}}},
+    ["134454349271430"]={"StonesparkSwing1",43,{{"P",400,15}}},
+    ["90021911048794"]={"ToonsCritAerial",64,{{"P",300,21}}},
+    ["95420340174143"]={"WealnWoeAirCrit",64,{{"P",300,31}}},
+    ["6055558740"]={"IceLasers",118,{{"P",50,27}}},
+    ["10413822826"]={"IceGuyCombo",86,{{"P",450,21},{"P",1250,21}}},
+    ["87084893315096"]={"ShogunEightHeavens",118,{{"P",530,51},{"P",1980,51},{"P",1600,51},{"P",950,51}}},
+    ["8085349676"]={"StrongLeft",420,{{"P",500,15}}},
+    ["16899875441"]={"FrostGrabWindup",53,{{"P",550,28}}},
+    ["123321475025790"]={"AraneaCrit",96,{{"P",500,20},{"P",1400,20},{"P",1000,20}}},
+    ["102109041124059"]={"Bonestomp",75,{{"J",500,50}}},
+    ["7675544287"]={"DeepOwlGrab",172,{{"D",350,69}}},
+    ["130566156191218"]={"ReverieCrit",53,{{"P",630,21}}},
+    ["100777123071173"]={"IceChampion3Hit",1002,{{"P",510,33},{"P",1120,32}}},
+    ["17292769123"]={"WardensBladeCrit",86,{{"P",650,34}}},
+    ["9941118927"]={"CelestialAssault",75,{{"P",870,27},{"P",340,28}}},
+    ["109165501462354"]={"KyrsglaiveCrit",80,{{"P",650,25}}},
+    ["6922310516"]={"SquidwardEruption",118,{{"D",300,50}}},
+    ["139109176874463"]={"1_GenericUntrainedFist1",107,{{"P",0,0}}},
+    ["97269504567525"]={"SharkoQuadSwipe",86,{{"P",450,31},{"P",2050,31},{"P",1450,31},{"P",950,31}}},
+    ["17120101081"]={"CoralSmash",161,{{"P",600,40}}},
+    ["112423929319383"]={"ShogunTripleFang",118,{{"J",500,32},{"J",2700,32},{"P",1900,32},{"P",1350,32}}},
+    ["8095864854"]={"SerpentCrit1",64,{{"P",500,25}}},
+    ["77591888013193"]={"BloodStakes",64,{{"P",400,90}}},
+    ["15713914142"]={"IceCarve",129,{{"B",200,0},{"E",2000,0}}},
+    ["75485891279258"]={"NemitsSickleCrit",129,{{"P",300,18}}},
+    ["16654105888"]={"ImperialM1_2",53,{{"P",350,16}}},
+    ["102858834757078"]={"ToonsM1_1",64,{{"P",533,16}}},
+    ["18966790283"]={"ENMITYRIGHLEFT",409,{{"P",900,107},{"P",1900,109}}},
+    ["7599155704"]={"LightningBlade",64,{{"P",0,18},{"P",300,16}}},
+    ["17108275299"]={"BrutePunch2",43,{{"P",450,20}}},
+    ["87546275535152"]={"Veinbreaker",64,{{"D",0,0}}},
+    ["87962259614393"]={"ParalyticDust",53,{{"D",300,15}}},
+    ["6500291394"]={"LightningImpact",107,{{"P",500,33}}},
+    ["90136907973692"]={"BloodtideRitual",140,{{"P",600,100},{"P",2100,100},{"P",1350,100},{"P",2800,100},{"P",2800,100},{"P",4250,100},{"P",3550,100}}},
+    ["13319847815"]={"MetalRampart",53,{{"P",430,15}}},
+    ["126184250609926"]={"IronQuills",70,{{"P",350,25}}},
+    ["113791985784867"]={"TitusStormboundLoop",140,{{"P",0,0}}},
+    ["16526843767"]={"QuartztoneCritAerial",129,{{"P",1050,20},{"P",550,20}}},
+    ["11834551880"]={"RogueConstructSwipe",53,{{"D",1200,29}}},
+    ["115757796989607"]={"WealnWoeM1_2",64,{{"P",533,16}}},
+    ["83367609184503"]={"CrimsonRain",75,{{"P",500,32}}},
+    ["18939487172"]={"PalmStrike",75,{{"P",380,16}}},
+    ["92111402670314"]={"ENMITYFLYSMASH",1540,{{"P",1300,300}}},
+    ["136701179709286"]={"RedDeathRunningCrit",75,{{"P",2750,27},{"P",350,18}}},
+    ["128613582420698"]={"TitusGrabDodge",75,{{"D",600,25}}},
+    ["7018046790"]={"EnforcerSwing1",32,{{"P",450,32}}},
+    ["10739102450"]={"CoralSpear",75,{{"P",500,71}}},
+    ["6396523003"]={"CrystalKick",107,{{"P",500,31}}},
+    ["13472893499"]={"IronSlam",75,{{"P",530,25}}},
+    ["7019686291"]={"EnforcerKick",32,{{"P",450,24}}},
+    ["9863424290"]={"RailbladeCrit",118,{{"P",350,20}}},
+    ["12138861998"]={"MaliceM1_3",43,{{"P",330,20}}},
+    ["11186652658"]={"TollM1_1",32,{{"P",275,15}}},
+    ["80709298050884"]={"PastryPasterCrit",64,{{"P",570,14}}},
+    ["137313477686049"]={"BloodOrb",70,{{"P",520,30}}},
+    ["5769343416"]={"BurningServants",96,{{"P",230,40},{"P",2000,40}}},
+    ["13262891882"]={"MetalLegDrop",53,{{"P",850,10}}},
+    ["17108566269"]={"BruteHeavyPunch",43,{{"D",700,28}}},
+    ["10168663111"]={"TacetDropKick",161,{{"P",0,0}}},
+    ["13290263661"]={"CurvedBladeCrit",53,{{"P",500,20},{"P",760,20}}},
+    ["118154222392812"]={"ShogunAerialDoubleSwing",118,{{"P",820,85},{"P",1620,96}}},
+    ["129588531110694"]={"ShogunGreatCleave",118,{{"B",600,32},{"E",1000,300}}},
+    ["15214200859"]={"RisingThunder",86,{{"P",400,15}}},
+    ["16372476897"]={"1_GenericKarita1",64,{{"P",500,24}}},
+    ["15881820093"]={"FlashfireSweep",53,{{"P",300,23},{"P",600,23}}},
+    ["16213151807"]={"Twincleave",86,{{"P",400,34},{"P",750,18}}},
+    ["74422917176963"]={"BlooudFoulerM1_3",75,{{"P",450,10}}},
+    ["138936750616581"]={"StoneKnightSwing2",96,{{"P",400,46}}},
+    ["7318254065"]={"SwordCritical",32,{{"P",500,18}}},
+    ["132405692502171"]={"ScarletCyclone",43,{{"P",400,23}}},
+    ["132499670118034"]={"Ice Champion 5 Hit Combo",1002,{{"P",640,33},{"P",2140,32},{"P",1210,32},{"D",3940,31},{"D",2800,32}}},
+    ["5750296638"]={"LightningChoke",107,{{"P",550,50}}},
+    ["10357806593"]={"WindKick",150,{{"P",450,28}}},
+    ["18589175041"]={"Restrain",75,{{"P",550,19}}},
+    ["93803643628347"]={"TitusLariat",204,{{"D",740,60}}},
+    ["16955614856"]={"WyrmCrit",86,{{"P",500,24}}},
+    ["119672037814127"]={"UmbriteSwing2",32,{{"P",400,15}}},
+    ["5064195992"]={"1_GenericGreatAxe1",64,{{"P",533,16}}},
+    ["110510943038279"]={"MawbladesCrit",75,{{"P",630,21},{"P",1100,21}}},
+    ["12772036355"]={"Punishment",86,{{"P",210,34}}},
+    ["123456225328134"]={"2_GenericTwinblade1",64,{{"P",533,16}}},
+    ["76782656543761"]={"ShogunShadowFold",118,{{"P",525,36},{"P",2650,36},{"P",2275,36},{"D",1375,36}}},
+    ["17197704130"]={"PyreKeeperM1_2",75,{{"P",300,16}}},
+    ["106711913879378"]={"StoneKnightKick",96,{{"D",500,43}}},
+    ["73539621266914"]={"CrescendoCrit",75,{{"P",1550,32},{"P",450,32}}},
+    ["7616100008"]={"IceBeam",129,{{"P",700,85}}},
+    ["81210323594166"]={"KaritaUpKick",64,{{"P",300,21}}},
+    ["6030770341"]={"HeavenlyWind",96,{{"P",300,46}}},
+    ["5968796999"]={"LightningStreamWindup",301,{{"P",0,31}}},
+    ["14976640312"]={"WhirlingBlade",96,{{"P",600,23}}},
+    ["72778500832762"]={"RatKingLeapSlash",290,{{"P",600,72}}},
+    ["89895614231097"]={"RatKingGoldenSlam",215,{{"P",2000,152}}},
+    ["18445489160"]={"WraithclawCritAerial",43,{{"P",400,21}}},
+    ["118860349069324"]={"Ice Champion Dash Slam",1002,{{"J",2550,104}}},
+    ["13253662736"]={"NeedleBarrage",193,{{"P",350,75}}},
+    ["16372422960"]={"PurpleCloud2",53,{{"P",325,15}}},
+    ["5052240252"]={"LightningBladeMagnet",43,{{"P",200,11}}},
+    ["14428785439"]={"CrimsonSurge",53,{{"P",550,25}}},
+    ["5074479705"]={"MiniCrabDoubleSwipe",129,{{"P",650,15},{"P",1000,15}}},
+    ["107771611881875"]={"WealnWoeM1_3",64,{{"P",533,16}}},
+    ["113419264758259"]={"UmbriteSwing3",32,{{"P",400,15}}},
+    ["84773513700650"]={"BloodCurdle",64,{{"P",900,72}}},
+    ["5968282214"]={"LightningAssault",100,{{"P",450,29}}},
+    ["11710417615"]={"SharkoCoral",215,{{"P",500,300}}},
+    ["12071495751"]={"PetrasCritWindup",91,{{"P",550,20}}},
+    ["11183196198"]={"IceHeroCrit",59,{{"P",500,53}}},
+    ["16536580165"]={"QuartztoneCrit",75,{{"P",490,19}}},
+    ["72537613591894"]={"RatKingTPCombo",226,{{"P",575,33},{"P",1840,33},{"P",1200,33}}},
+    ["6428519131"]={"DeepSpiderLeftSwing",107,{{"P",500,40}}},
+    ["139465383955578"]={"RisingStarSilentheart",53,{{"P",400,25}}},
+    ["6675703249"]={"2_GenericGreatsword2",64,{{"P",533,16}}},
+    ["98485831363157"]={"OfficerSaberCrit",64,{{"P",400,23}}},
+    ["7018083796"]={"EnforcerSwing2",32,{{"P",450,20}}},
+    ["9356892933"]={"SharkoGun",129,{{"P",460,50}}},
+    ["127741055541488"]={"IceChampion4Hit",1002,{{"P",640,33},{"D",3100,32},{"J",2040,32},{"P",1340,32}}},
+    ["15248806343"]={"DrakemawCrit",32,{{"P",330,18}}},
+    ["109984038425740"]={"RiteCrit",53,{{"P",50,21}}},
+    ["94401200412230"]={"RatKingStabSlash",312,{{"P",180,51},{"P",1050,51}}},
+    ["17481282052"]={"SaintFire",172,{{"P",800,24}}},
+    ["100947251441923"]={"RatKingTurnDash",204,{{"P",450,50}}},
+    ["132792155877270"]={"ChorusCrit",53,{{"P",1250,20},{"P",550,16}}},
+    ["87085678581483"]={"MirrorIllusion",53,{{"D",400,50}}},
+    ["17481293842"]={"SaintGale",75,{{"P",0,0}}},
+    ["17108258606"]={"BrutePunch1",43,{{"P",450,20}}},
+    ["13989464729"]={"GransudaCrit",70,{{"P",550,27}}},
+    ["81791470214091"]={"RiteCritSlam",64,{{"P",0,40}}},
+    ["9832727905"]={"RailbladeM1_3",48,{{"P",400,19}}},
+    ["12496640760"]={"MaliceAerial",43,{{"P",400,15}}},
+    ["80910993304950"]={"SkullPiercerCrit",75,{{"P",400,20}}},
+    ["111647546998749"]={"RegentGrab",1002,{{"P",450,300}}},
+    ["121029419529086"]={"DeathFromAbove",96,{{"P",450,23},{"P",1550,23},{"P",850,23}}},
+    ["7598898608"]={"IceSmashWindup",53,{{"P",500,21}}},
+    ["9717753391"]={"FireBladeStarkindred",96,{{"P",900,45},{"P",1200,45},{"P",1050,45},{"P",1500,45},{"P",1350,45},{"P",1650,45}}},
+    ["9681421310"]={"BoneBoyArmSweep1",96,{{"P",550,20}}},
+    ["123260957812568"]={"TitusGroundPound",129,{{"D",1020,51}}},
+    ["77966503093128"]={"VigillongswordCrit",64,{{"P",500,18}}},
+    ["12138860062"]={"MaliceM1_2",43,{{"P",330,20}}},
+    ["121771684522987"]={"WindCarve1",100,{{"B",400,43},{"E",1500,40}}},
+    ["16337192866"]={"IceCarveSpin",140,{{"B",350,0},{"E",3100,50}}},
+    ["96971457742631"]={"WSRoar",625,{{"P",5350,300}}},
+    ["17481300369"]={"SaintIce",75,{{"P",350,25}}},
+    ["7627049402"]={"1_GenericSpear2",64,{{"P",533,16}}},
+    ["104616759679357"]={"2Inferno3",43,{{"P",400,16}}},
+    ["8169914770"]={"Grappler",64,{{"P",400,14}}},
+    ["74575549085897"]={"FractineCrit",64,{{"P",1300,24},{"P",500,27}}},
+    ["12071557016"]={"PetrasCritGo",86,{{"P",200,0}}},
+    ["6470684331"]={"AstralWind",64,{{"P",400,25}}},
+    ["134600514326413"]={"ShogunDazeSwing",118,{{"P",2000,32},{"P",880,32}}},
+    ["100190998225588"]={"1_GenericTwinblade2",64,{{"P",533,16}}},
+    ["9921853885"]={"KingCroccoSlam",118,{{"B",500,40},{"E",900,300}}},
+    ["15449613429"]={"WindForge",167,{{"P",1750,118}}},
+    ["117058220308511"]={"2Inferno2",43,{{"P",400,16}}},
+    ["9544206893"]={"BounderLeap",118,{{"B",800,300},{"E",1200,55}}},
+    ["18445492872"]={"WraithclawCrit",100,{{"P",1600,29},{"P",400,15}}},
+    ["18967389067"]={"ENMITYSTOMPSLICE",323,{{"P",750,102},{"P",1950,103}}},
+    ["16261490439"]={"MaestroTripleSlash",150,{{"P",600,43},{"P",1750,43},{"P",1000,43}}},
+    ["129434390222986"]={"TitusGrab",107,{{"P",500,19}}},
+    ["18129125142"]={"SkyshatterRound",107,{{"P",480,33}}},
+    ["8205670183"]={"BrainsuckerDive",53,{{"P",1650,12}}},
+    ["72369061749089"]={"StoneKnightSwing1",96,{{"P",400,46}}},
+    ["7666455222"]={"WindBlade",53,{{"P",100,33}}},
+    ["9629695751"]={"ChampionsWhirlthrow",70,{{"P",600,14}}},
+    ["9544192782"]={"BounderSwing1",118,{{"P",500,29}}},
+    ["9832721746"]={"RailbladeM1_1",48,{{"P",400,19}}},
+    ["9710538334"]={"BoneBoyChoke",96,{{"D",750,20}}},
+    ["18556305100"]={"NocturneCritFollowup",96,{{"P",450,50}}},
+    ["11572468462"]={"MudskipperSlash1",43,{{"P",200,9}}},
+    ["83158542187178"]={"Cryptrunning",64,{{"P",300,25}}},
+    ["11186656574"]={"TollM1_3",32,{{"P",275,15}}},
+    ["77160956516659"]={"UmbriteSwing1",32,{{"P",400,15}}},
+    ["17481286354"]={"SaintLightning",96,{{"P",500,15}}},
+    ["18441684191"]={"KanaboCritRunning",64,{{"P",2100,19},{"P",1280,19},{"P",800,19}}},
+    ["13277887570"]={"DualCurvedBladeCrit",75,{{"P",290,15}}},
+    ["6054920207"]={"CrystalImpaleWindup",96,{{"P",350,19}}},
+    ["122256431354649"]={"1_GenericGreatcannon2",64,{{"P",533,16}}},
+    ["107653610777693"]={"2_GenericTwinblade2",64,{{"P",533,16}}},
+    ["9903097211"]={"SharkoDropKick",150,{{"D",420,42}}},
+    ["106886961189983"]={"GolemUpperCut",86,{{"D",500,40}}},
+    ["10451138202"]={"BruteSwipe1",75,{{"D",400,16}}},
+    ["11573034823"]={"MudskipperSlash2",43,{{"P",200,9}}},
+    ["16873988732"]={"JetstrikerKick",107,{{"P",400,0}}},
+    ["7542502881"]={"FlameLeap",75,{{"P",400,31}}},
+    ["94626092299428"]={"SpectralM1_1",32,{{"P",250,14}}},
+    ["133310040571072"]={"Heartwing",86,{{"P",725,20}}},
+    ["117389921732038"]={"RegentFinalHit",1012,{{"P",225,300}}},
+    ["17197732174"]={"PyreKeeperM1_3",75,{{"P",300,16}}},
+    ["91389074160755"]={"SharkoBeam",183,{{"D",2920,142},{"D",4850,142}}},
+    ["13269418897"]={"MetalDropKick",53,{{"P",400,28}}},
+    ["7627372304"]={"2_GenericSpear1",64,{{"P",533,16}}},
+    ["8249271040"]={"RapierCritical",32,{{"P",400,21}}},
+    ["15375131191"]={"FlameScourge",86,{{"P",500,40}}},
+    ["9470857690"]={"ShadeBringer",53,{{"P",180,32}}},
+    ["98679832505566"]={"TitusGroundStomp",75,{{"D",980,75}}},
+    ["13799655062"]={"SquidwardSlash2",43,{{"P",250,15}}},
+    ["15302935464"]={"FlashdrawStrike",161,{{"P",0,23}}},
+    ["8199600822"]={"AshSlam",75,{{"P",400,43},{"P",600,34}}},
+    ["7961600084"]={"CrabboRexFall",86,{{"D",200,50}}},
+    ["101420289979512"]={"Twinstrikes",43,{{"P",600,19}}},
+    ["6728862735"]={"TerrapodStandSwipe",53,{{"P",500,28}}},
+    ["91712846887182"]={"HullwreckerCrit",86,{{"D",880,21}}},
+    ["82898164556000"]={"TitusStormbound",53,{{"D",150,62}}},
+    ["15433825224"]={"ElectroCarveMagnet",204,{{"P",400,40}}},
+    ["118991358495157"]={"ForgeGHCrit",53,{{"P",380,15},{"P",900,18}}},
+    ["7599175716"]={"StormcallerSlash",43,{{"P",550,16}}},
+    ["95605722077074"]={"FangRunningCrit",96,{{"P",400,21}}},
+    ["9422296675"]={"CarbuncleLeap",32,{{"P",850,15}}},
+    ["6728950754"]={"TerrapodTripleSwipe",118,{{"P",500,31},{"P",1800,31},{"P",1150,31}}},
+    ["6017393708"]={"GaleLungeWindup",75,{{"P",410,20}}},
+    ["131207934895342"]={"SpectralCrit",32,{{"P",400,15}}},
+    ["100635703599003"]={"RapierPierce",64,{{"P",600,45}}},
+    ["139898407143891"]={"VanguardAirKick",64,{{"P",300,21}}},
+    ["138417702895229"]={"1_GenericTwinblade1",64,{{"P",533,16}}},
+    ["8286153000"]={"DukeWindBlast",53,{{"P",550,25}}},
+    ["11710290503"]={"SharkoKick",86,{{"D",550,20}}},
+    ["9212883524"]={"HalbertCrit",64,{{"P",650,46}}},
+    ["15106225064"]={"LFTCrit3",53,{{"D",450,19}}},
+    ["7019018522"]={"EnforcerSpin",107,{{"D",400,100}}},
+    ["7960934455"]={"CrabboRexBeam",118,{{"B",900,40},{"E",2000,72}}},
+    ["5053295423"]={"DarkBladeSpin",75,{{"P",0,23}}},
+    ["5828315760"]={"AirForce",107,{{"P",0,42}}},
+    ["13529982886"]={"MetalHug",64,{{"P",700,14}}},
+    ["16654099937"]={"ImperialM1_1",53,{{"P",350,16}}},
+    ["7861135817"]={"LightningKick",64,{{"P",550,21}}},
+    ["7599400319"]={"IceSmashFollowup",64,{{"P",700,20}}},
+    ["127907374073443"]={"ScoundrelCrit",43,{{"P",1100,18}}},
+    ["15105011815"]={"LFTCrit2",64,{{"P",400,25}}},
+    ["12706574441"]={"PromDraw",102,{{"P",500,60}}},
+    ["88057174463397"]={"HailbreakerCrit",86,{{"P",340,31},{"P",1300,32}}},
+    ["8204924934"]={"BrainsuckerKick",53,{{"P",440,21}}},
+    ["15331452847"]={"ElectroCarveBlast",75,{{"P",800,51},{"P",1200,51},{"P",1000,51},{"P",1400,51},{"P",1400,51},{"P",1800,51},{"P",1600,51},{"P",2200,51},{"P",2000,51}}},
+    ["5968288116"]={"LightningSlash",323,{{"P",500,300}}},
+    ["80513922848003"]={"1Inferno1",43,{{"P",400,16}}},
+    ["127923998122186"]={"RatKingTPSlash",301,{{"P",50,50},{"P",500,50}}},
+    ["17758627105"]={"EmotionWave",53,{{"P",400,25}}},
+    ["16961331275"]={"WyrmCritSlide",53,{{"P",400,34}}},
+    ["114805982806619"]={"RatKingGoldenSlamCombo",107,{{"P",480,40},{"P",2400,71},{"P",980,40}}},
+    ["6500704554"]={"GolemSmack",43,{{"D",600,25}}},
+    ["133484657892607"]={"CanorFangCrit",129,{{"P",400,14}}},
+    ["111781160894259"]={"ToonsM1_3",64,{{"P",533,16}}},
+    ["81062541535552"]={"MayhemSilentheart",86,{{"P",700,0}}},
+    ["130981453118493"]={"SpinAttack",53,{{"P",250,32}}},
+    ["17119287814"]={"PyreKeeperCritAerial",161,{{"P",400,20}}},
+    ["100404024900445"]={"StonesparkSwing2",43,{{"P",400,15}}},
+    ["18675722274"]={"ChainFollowup",64,{{"P",400,10}}},
+    ["98357653035720"]={"TantoCrit",53,{{"P",580,18}}},
+    ["10258479464"]={"DarksteelSwordCrit",86,{{"P",850,21}}},
+    ["8290626574"]={"DukeStomp",161,{{"D",750,50}}},
+    ["10880473795"]={"EnforcerPullHuman",150,{{"P",700,103}}},
+    ["137620474756361"]={"Ice Champion Thrust",1002,{{"D",350,33}}},
+    ["9681905891"]={"BoneBoyRushWindup",129,{{"P",800,14}}},
+    ["80865399851806"]={"TitusKick",301,{{"D",200,68}}},
+    ["122286859045617"]={"RazorBlitz",43,{{"P",400,20}}},
+    ["91060638385027"]={"DuskguardAxeCrit",64,{{"P",480,16}}},
+    ["7004327185"]={"CrazySword",75,{{"P",350,19}}},
+    ["106268260112496"]={"Ice Champion Windup Slash",1002,{{"B",500,33},{"E",2000,33}}},
+    ["15941738769"]={"PermaFrostPrison",75,{{"P",400,75}}},
+    ["103325425676000"]={"ScalesplitterCrit",43,{{"P",400,18}}},
+    ["100615685249881"]={"RatKingSpinMove",150,{{"P",220,106},{"P",820,106},{"P",520,106}}},
+    ["137594192318552"]={"Impel",53,{{"B",450,36},{"E",1150,53}}},
+    ["15789927733"]={"TempestBlitz",86,{{"P",50,40}}},
+    ["8215751569"]={"FlameLeapReversal",118,{{"P",500,0}}},
+    ["7618754583"]={"FirePalm",75,{{"P",50,43}}},
+    ["119153579346494"]={"2_GenericStaff3",64,{{"P",533,16}}},
+    ["9359720148"]={"ShadeDevour",53,{{"P",0,29},{"P",250,29}}},
+    ["17665624417"]={"RhythmAdvance",43,{{"P",0,31}}},
+    ["7968088101"]={"Headbutt",21,{{"P",200,10}}},
+    ["12108376249"]={"EclipseKick2",43,{{"P",350,18}}},
+    ["15250125394"]={"EdenstaffCrit",204,{{"P",1500,40}}},
+    ["118532593654437"]={"ChorusDivide",226,{{"D",1250,122}}},
+    ["17208601112"]={"PyreKeeperM1_Aerial",53,{{"P",300,16}}},
+    ["96701006735071"]={"OwlPrimeStomp",172,{{"P",820,60}}},
+    ["80367812090420"]={"RatKingDashCombo",150,{{"P",475,31},{"P",1990,31},{"P",1175,31},{"P",2300,31},{"P",3025,31}}},
+    ["8285321158"]={"DukeGrasp",150,{{"P",1100,72}}},
+    ["110164806111956"]={"AuthortyPunchFloruish",204,{{"P",300,12}}},
+    ["9536688585"]={"ArcWave",183,{{"P",450,60}}},
+    ["16926301301"]={"JetstrikerFakeStrike",107,{{"P",300,20},{"P",1000,40},{"P",500,40}}},
+    ["6038858570"]={"DarkBlade",43,{{"P",160,21}}},
+    ["16214012662"]={"SkyshatterKick",161,{{"P",1450,40},{"P",1750,40}}},
+    ["112050896536834"]={"ENMITYDASH",1540,{{"D",850,300},{"P",2620,300}}},
+    ["6017418456"]={"GaleLungeGo",118,{{"P",200,0}}},
+    ["6385078248"]={"ClutchingShadow",86,{{"P",200,51}}},
+    ["133763199472108"]={"IceChampionSpike",1002,{{"D",870,33},{"D",3210,32},{"J",2100,32},{"P",1520,32}}},
+    ["7627558238"]={"2_GenericSpear2",64,{{"P",533,16}}},
+    ["7673097597"]={"OwlCharge",172,{{"P",450,40}}},
+    ["9400896040"]={"ShoulderBashGo",107,{{"P",0,0}}},
+    ["16707905895"]={"ImperialVortexGo",129,{{"P",0,10}}},
+    ["82036457304798"]={"TitusVent",43,{{"P",400,30}}},
+    ["13567686046"]={"MetalRush",86,{{"P",350,0}}},
+    ["7774139807"]={"PortalsKick",64,{{"D",0,20}}},
+    ["134961845162650"]={"StonesparkHeavy",43,{{"P",400,16}}},
+    ["11186654931"]={"TollM1_2",32,{{"P",275,15}}},
+    ["8310877920"]={"Windgun",86,{{"P",400,40}}},
+    ["139770040216235"]={"RegentGrapplePull",1012,{{"D",500,300}}},
+    ["13246809405"]={"NeedleBarrageBlast",129,{{"P",470,71}}},
+    ["7942002115"]={"CrabboDoubleSlash",107,{{"P",500,40},{"P",1050,40}}},
+    ["18443883458"]={"KanaboCrit",64,{{"P",50,29}}},
+    ["130877926065710"]={"OwlPrimeExplosion",161,{{"D",1280,140}}},
+    ["18319686489"]={"KyrswynterCritRunning",118,{{"D",1300,31},{"D",1850,31}}},
+    ["98206272834105"]={"WSRoll",431,{{"P",6400,300}}},
+    ["82315723491864"]={"ElderPrimaUltimateStomp",215,{{"P",2550,151}}},
+    ["128614295452457"]={"IronRunningCrit",53,{{"P",0,18}}},
+    ["7620630583"]={"ShadowRoar",140,{{"P",300,40}}},
+    ["14169996512"]={"HairSpray",32,{{"B",200,7},{"E",600,50}}},
+    ["10413826409"]={"IceGuyThrow",129,{{"P",1050,51}}},
+    ["10053070573"]={"CrescentCrit",102,{{"P",450,9}}},
+    ["16372427756"]={"PurpleCloud3",53,{{"P",325,15}}},
+    ["13413457604"]={"RadiantDawn",172,{{"D",900,36}}},
+    ["12990989418"]={"FlarebloodCrit",129,{{"P",430,130}}},
+    ["8176091986"]={"CrabboSlam",107,{{"P",1100,40}}},
+    ["124301136814681"]={"ScoundralSaberCritical",75,{{"P",700,25}}},
+    ["16707867563"]={"ImperialCrit",86,{{"P",450,33}}},
+    ["70499364296634"]={"UmbralSlashMed",53,{{"P",400,25}}},
+    ["5121733951"]={"DoubleSharkoSwipe",86,{{"P",450,29},{"P",950,29}}},
+    ["18867175628"]={"BoltcrusherCrit",75,{{"P",550,18}}},
+    ["96751478415634"]={"WealnWoeCrit",75,{{"P",600,18}}},
+    ["16550960639"]={"MetalFakeout",107,{{"P",500,31}}},
+    ["9236612216"]={"ShardBowWindup",161,{{"P",500,37}}},
+    ["119723009958796"]={"SeraphSpearCrit",75,{{"P",450,14}}},
+    ["106306743037005"]={"WealnWoeRunningCrit",150,{{"P",350,25}}},
+    ["8046864635"]={"FireBlade",64,{{"P",500,20}}},
+    ["18208445321"]={"DeepspindleCrit",86,{{"P",650,25}}},
+    ["5953326460"]={"RisingFlameWindup",64,{{"P",400,33}}},
+    ["11867360757"]={"RogueConstructGroundPound",86,{{"P",850,53}}},
+    ["9544183744"]={"BounderSwing2",118,{{"P",500,29}}},
+    ["7620633231"]={"ShadowRoarWindup",53,{{"P",450,36}}},
+    ["76842464533258"]={"RedDeathCrit",75,{{"P",660,20}}},
+    ["7007974914"]={"CrazyGuns",64,{{"B",100,27},{"P",1300,50},{"E",900,56}}},
+    ["7014172795"]={"KaidoDoubleSwipe",204,{{"P",450,60},{"P",850,60}}},
+    ["6356249386"]={"LethalInjection",118,{{"P",600,15}}},
+    ["5117879514"]={"SharkoSwipe",86,{{"P",450,31}}},
+    ["5773977536"]={"Chainwarden Pull",0,{{"P",400,31}}},
+    ["7667146179"]={"TempestWind",75,{{"P",400,25}}},
+    ["11876148070"]={"EthironBeam",1000,{{"P",1100,300}}},
+    ["14531935090"]={"ChaserSlam",204,{{"P",1000,300}}},
+    ["17665602554"]={"TacetKick",86,{{"P",130,14}}},
+    ["9893133020"]={"RailbladeCritAerial",91,{{"P",400,20},{"P",600,32}}},
+    ["7271659917"]={"EnforcerPullStart",129,{{"D",400,100}}},
+    ["101606363724786"]={"ImperatorsCrit",75,{{"P",500,18}}},
+    ["139686454345909"]={"BellSpinCresendo",215,{{"P",800,60}}},
+    ["137539842058795"]={"VeinTendrils",156,{{"P",800,102}}},
+    ["13643852843"]={"RocketLance",64,{{"P",500,12}}},
+    ["6318273143"]={"ShadowAssault",107,{{"P",500,18}}},
+    ["132988395977398"]={"ParalyticDustAOE",64,{{"D",300,20}}},
+    ["17293877605"]={"WardensBladeCrit2",75,{{"P",250,25}}},
+    ["8198492537"]={"ExhaustionStrike",43,{{"P",350,23}}},
+    ["18553734325"]={"NocturneCrit",96,{{"P",650,20}}},
+    ["129221485664326"]={"FalchionCrit",53,{{"P",400,20}}},
+    ["12883012690"]={"GremorianLongSpearCrit",312,{{"P",500,28}}},
+    ["11959603858"]={"EclipseKick",86,{{"P",875,24}}},
+    ["134709369301367"]={"RegentUnreactableStrike",1077,{{"P",0,300}}},
+    ["6607519294"]={"1_GenericGreatsword1",64,{{"J",533,16}}},
+    ["97570885662399"]={"LegionKataMasteryCrit",129,{{"P",400,14}}},
+    ["80841795666744"]={"EdenbrandCrit",107,{{"D",1900,31}}},
+    ["9681916972"]={"BoneBoySpikeFloor",161,{{"J",900,99}}},
+    ["96265399948947"]={"TitusKickWindup",64,{{"D",400,25}}},
+    ["16021787986"]={"ShatteredKatanaCrit",75,{{"P",350,18}}},
+    ["9357410713"]={"SharkoLaser",129,{{"P",1550,80}}},
+    ["84099118348290"]={"SanguineDive",32,{{"P",200,19}}},
+    ["16052265121"]={"FrozenServantsBlast",75,{{"P",1000,36}}},
+    ["82335285372711"]={"GolemStompNew",43,{{"J",550,25}}},
+    ["14428522483"]={"ViciousDescent",107,{{"P",750,21}}},
+    ["84010010955504"]={"BloodfoulerCrit",37,{{"P",800,27}}},
+    ["106858298622632"]={"1_GenericGreatcannon1",64,{{"P",533,16}}},
+    ["17481302463"]={"SaintIce2",43,{{"P",100,24}}},
+    ["80463427840633"]={"LordRegentRightHook",1034,{{"P",500,300}}},
+    ["7367818208"]={"GreatswordCritical",118,{{"P",800,21}}},
+    ["11438175479"]={"CrawlerSwipes",64,{{"P",400,24},{"P",1150,24}}},
+    ["7612146010"]={"IceSaber2",86,{{"P",200,16}}},
+    ["83123470732503"]={"NightAxeCrit",53,{{"P",500,15}}},
+    ["13610101542"]={"StormseyeCrit",96,{{"P",550,50},{"P",1250,40},{"P",650,40}}},
+    ["7600224169"]={"1_GenericSword2",64,{{"P",533,16}}},
+    ["9903304018"]={"SharkoGrab",129,{{"D",400,100}}},
+    ["9422599069"]={"ShoulderBashWindup",43,{{"P",350,14}}},
+    ["10768748584"]={"EnforcersAxeCrit",96,{{"P",875,14}}},
+    ["8228293862"]={"KingCroccoPoisonBreath",86,{{"D",600,31}}},
+    ["14181029595"]={"PrecisionCuts",96,{{"P",300,16},{"P",900,16},{"P",700,16}}},
+    ["80169226986818"]={"Ice Champion Sweep",1002,{{"J",570,33}}},
+    ["7938093143"]={"CrabboGrab",107,{{"D",500,40}}},
+    ["129800120542781"]={"GolemDoubleSlamNew",43,{{"P",450,25}}},
+    ["88620745767944"]={"SpectralM1_2",32,{{"P",250,14}}},
+    ["12564120372"]={"GroundSlideSilentheart",96,{{"P",500,20}}},
+    ["8041947316"]={"TerrapodStampede",193,{{"P",500,15},{"P",1800,15},{"P",1200,15}}},
+    ["109851130526576"]={"ENMITYNEWSLASH",528,{{"P",1250,100}}},
+    ["16387878472"]={"PurpleCloudCrit",53,{{"P",0,19}}},
+    ["6428525211"]={"DeepSpiderDoubleStab",107,{{"P",400,40}}},
+    ["125702527468447"]={"PyreKeeperCritRunningHit",43,{{"P",500,18}}},
+    ["5963021481"]={"PhoenixSlam",43,{{"P",425,25}}},
+    ["15104780537"]={"LFTCrit1",75,{{"P",450,14}}},
+    ["117202493332843"]={"BloodfoulerCritRunning",59,{{"P",450,32}}},
+    ["10451129790"]={"BruteSlam",75,{{"D",780,21}}},
+    ["89448051861345"]={"Lumberaxe",80,{{"P",400,14}}},
+    ["5680585677"]={"LionfishTripleBite",86,{{"P",350,49},{"P",1950,40},{"P",1150,45}}},
+    ["9474993606"]={"CroccoPoison",107,{{"D",1000,25}}},
+    ["16372412925"]={"PurpleCloud1",53,{{"P",325,15}}},
+    ["18866452701"]={"BoltcrusherCritRunning",86,{{"P",700,20}}},
+    ["7612116246"]={"IceSaber1",86,{{"P",100,32}}},
+    ["15382135299"]={"GolemHammer",96,{{"P",0,0}}},
+    ["15229223629"]={"Onslaught",86,{{"P",700,24}}},
+    ["99450771029342"]={"BloodFoulerM1_2",75,{{"P",450,10}}},
+    ["76066030388144"]={"RatKingDoubleSlashDash",118,{{"P",580,34},{"P",2300,42},{"P",1390,34}}},
+    ["6428533082"]={"DeepSpiderBite",107,{{"P",600,40}}},
+    ["18510057229"]={"SoulthornCrit",75,{{"P",850,72}}},
+    ["7003448248"]={"CrazyGS",86,{{"P",600,41}}},
+    ["7608480718"]={"FireForgeWindup",571,{{"P",300,23}}},
+    ["8379406836"]={"RapidSlashes",118,{{"P",600,50}}},
+    ["12138857946"]={"MaliceM1_1",43,{{"P",330,20}}},
+    ["5832842794"]={"MudskipperBlast",86,{{"D",50,90}}},
+    ["17116756734"]={"PyreKeeperCrit",86,{{"P",450,23},{"P",1300,28},{"P",1100,23}}},
+    ["15238144593"]={"RelentlessFlames",32,{{"P",430,21}}},
+    ["137565901647190"]={"SpectralM1_3",32,{{"P",250,14}}},
+    ["11834549387"]={"RogueConstructStomp",86,{{"P",900,40}}},
+    ["6607538047"]={"1_GenericGreatsword2",64,{{"P",533,16}}},
+    ["124963391435150"]={"ShogunDoubleSwing",118,{{"D",1020,36},{"D",1700,36}}},
+    ["137978211994071"]={"2Inferno1",43,{{"P",400,16}}},
+    ["15577323908"]={"KaritaDiveBomb",172,{{"P",0,0}}},
+    ["10451145418"]={"BruteSwipe2",75,{{"D",400,16}}},
+    ["9422278968"]={"CarbuncleFlail",53,{{"P",900,15},{"P",2400,15},{"P",2000,15},{"P",1500,15}}},
+    ["109488905019243"]={"TwinstrikesFollowup",43,{{"P",600,19}}},
+    ["18442438270"]={"FlamingScourgeReversal",140,{{"P",600,128}}},
+    ["7612564657"]={"IceSaber3",86,{{"P",200,16}}},
+    ["106608030834708"]={"ToonsM1_2",64,{{"P",533,16}}},
+    ["85186188251021"]={"AuthorityOppressive",204,{{"P",300,12}}},
+    ["104003503692240"]={"PyreKeeperCritRunning",140,{{"P",0,20}}},
+    ["107517860698953"]={"SliceNDice",75,{{"P",350,32}}},
+    ["18967397842"]={"ENMITYHOMERUN",226,{{"D",530,100}}},
+    ["122349068527890"]={"PalaceTachiCrit",43,{{"P",700,18}}},
+    ["8095869307"]={"SerpentCrit2",64,{{"P",100,25}}},
+    ["10104294736"]={"LinkstrikerLink",118,{{"P",400,300}}},
+    ["9726608174"]={"ContractorGrab",140,{{"P",450,109}}},
+    ["11308969885"]={"FireHeroCrit",59,{{"B",300,30},{"E",900,88}}},
+    ["108775350619127"]={"Updraft",53,{{"P",370,25}}},
+    ["121003629056681"]={"BloodFoulerM1_1",75,{{"P",450,10}}},
+    ["86527092652774"]={"ShogunUpsweep",118,{{"P",700,32}}},
+    ["121688591791316"]={"LumensplitterCrit",140,{{"P",3100,43},{"P",1800,45},{"P",950,41}}},
+    ["93913813469029"]={"PyreKeeperCritRunningWindup",32,{{"P",300,18}}},
+    ["11312302005"]={"WindHerCrit",86,{{"P",500,27}}},
+    ["8375086403"]={"MastersFlourish",64,{{"P",350,25},{"P",800,20}}},
+    ["96446374278412"]={"RatKingGiantSlash",1023,{{"P",325,50}}},
+    ["99711177955459"]={"LightningBeam",118,{{"P",400,55}}},
+    ["15787213583"]={"RandomWindMove",107,{{"P",750,60}}},
+    ["72826158592698"]={"RimebreakerCrit",96,{{"P",400,31}}},
+    ["16746044904"]={"ImperialSlam",96,{{"P",550,28}}},
+    ["99685895455082"]={"RatKingTripleFeint",150,{{"P",680,31}}},
+    ["100709561068031"]={"RisingStarLightSilentheart",53,{{"P",400,25}}},
+    ["115289020018430"]={"DreadWhisper",59,{{"P",350,19}}},
+    ["11468287607"]={"ShadowHb",86,{{"P",500,31}}},
+    ["17481307114"]={"ArdourSlicer",75,{{"P",425,46}}},
+    ["16654113357"]={"ImperialM1_3",53,{{"P",350,16}}},
+    ["18585956004"]={"Restrain_2",161,{{"P",550,19}}},
+    ["123056759322514"]={"SkyreapCrit",53,{{"P",500,14},{"P",1700,16}}},
+    ["14953939237"]={"MetalBall",129,{{"B",500,0},{"P",0,0}}},
+    ["17197593993"]={"PyreKeeperM1_1",75,{{"P",300,16}}},
+    ["93964938784148"]={"2_GenericStaff",64,{{"P",533,16}}},
+    ["9690822091"]={"BoneBoyRushGo",204,{{"P",150,20}}},
+    ["92111402678314"]={"ENMITYLEAP",2101,{{"P",1280,300}}},
+    ["14954130177"]={"Caltrops",64,{{"P",200,23}}},
+    ["99308528426034"]={"UmbriteCrit",86,{{"P",500,18},{"P",950,25}}},
+    ["13799614234"]={"SquidwardSlash1",43,{{"P",250,15}}},
+    ["14428696078"]={"SoulflareSiphon",59,{{"P",370,20}}},
+    ["11508725111"]={"EthironPunch",517,{{"P",1450,225}}},
+    ["8172871094"]={"RifleSpearCrit",86,{{"P",370,20}}},
+    ["5067090007"]={"1_GenericGreatAxe2",64,{{"P",533,16}}},
+    ["9544203895"]={"BounderChargePrep",118,{{"D",1000,18}}},
+    ["12378124969"]={"CeaselessSlashes",64,{{"P",125,31}}},
+    ["9474995715"]={"CroccoPoisonThrow",107,{{"P",300,25}}},
+    ["11493920418"]={"Scythe_1",161,{{"P",300,16}}},
+    ["104396998895690"]={"FangCoilCritical",43,{{"P",400,20}}},
+    ["14181944470"]={"CloseShave",140,{{"P",400,0}}},
+    ["6922042769"]={"SquibboSlide",107,{{"P",0,40}}},
+    ["7007372121"]={"CrazyAxe",96,{{"P",1800,27}}},
+    ["114108670383026"]={"1_GenericTwinblade3",64,{{"P",533,16}}},
+    ["8018953639"]={"ShadowEruptionCast",64,{{"P",50,25}}},
+    ["9366093103"]={"ShadeBringerSpring",53,{{"P",320,31}}},
+    ["7014547998"]={"KaidoWhip",204,{{"P",450,80}}},
+    ["105119461600751"]={"IceEruptionBoss",0,{{"D",500,80}}},
+    ["96251946143797"]={"1Inferno3",43,{{"P",400,16}}},
+    ["11328614766"]={"ContractorPull",134,{{"P",450,28}}},
+    ["7794268358"]={"RisingWind",59,{{"P",0,25}}},
+    ["96388262269233"]={"HailbreakerCritHit",86,{{"P",600,31},{"P",1600,32}}},
+    ["7639988883"]={"DeepOwlSwipe2",86,{{"P",750,31}}},
+    ["123780310762764"]={"ToonsCrit",64,{{"P",300,16}}},
+    ["15121611060"]={"RisingFrost",64,{{"P",1000,55},{"P",300,50},{"P",600,50}}},
+    ["70906009312691"]={"ENMITYSLASHLEAP",528,{{"P",1250,100}}},
+    ["12496646061"]={"MaliceRunning",43,{{"P",450,15}}},
+    ["87039001813522"]={"WealnWoeM1_1",64,{{"P",533,16}}},
+    ["9832724876"]={"RailbladeM1_2",48,{{"P",400,19}}},
+    ["8095873745"]={"SerpentCrit3",64,{{"P",100,25}}},
+    ["7003342450"]={"ElectroCarve",64,{{"B",280,20},{"E",500,50}}},
+    ["17363185033"]={"TridentSpearCrit",96,{{"P",450,15}}},
+    ["11638263796"]={"MechaGatling",150,{{"B",200,24},{"E",2500,103}}},
+    ["11095471496"]={"CroccoRam",107,{{"P",550,25},{"P",1670,77}}},
+    ["8265980703"]={"IceLance",64,{{"P",350,0}}},
+    ["10437902558"]={"IceGuyFlip",129,{{"P",1000,33}}},
+    ["7543558046"]={"FlameAssault",193,{{"P",600,15}}},
+    ["5750353585"]={"FlameGrab",102,{{"B",0,34},{"E",400,60}}},
+    ["16394277950"]={"TwisterKicks",75,{{"P",400,20},{"P",550,32}}},
+    ["9461033190"]={"AscensionWindup",193,{{"D",1200,41}}},
+    ["11219902982"]={"DreadBreath",172,{{"P",550,85}}},
+    ["12138869158"]={"MaliceCrit",75,{{"P",400,19}}},
+    ["12071942369"]={"PetrasCritFollowup",59,{{"P",650,15}}},
+    ["7639648215"]={"DeepOwlSwipe1",86,{{"P",450,31}}},
+    ["6428530032"]={"DeepSpiderSpit",75,{{"D",600,40}}},
+    ["101880653361558"]={"RisingStarMedSilentheart",53,{{"P",400,25}}},
+} }
+AP.PARTS = {
+    ["CBNormal"]={"CurvedBlade",150,true,30,{{"P",100,0}}},
+    ["IceBird"]={"IceBird",86,true,31,{{"P",0,0}}},
+    ["Gun"]={"MetalTurret",75,true,32,{{"P",300,0}}},
+    ["Spike"]={"PermaFrostSparks",53,true,0,{{"P",800,15}}},
+    ["PhoenixFlash"]={"FlameBlind",183,false,0,{{"P",400,150}}},
+    ["Bangles"]={"GaleSaintsworn",96,false,42,{{"P",500,25}}},
+    ["ExplosionPartPhoenix"]={"ExplosionPartPhoenix",183,true,0,{{"P",0,50}}},
+    ["EruptionPart"]={"Tornado",129,false,20,{{"B",100,31},{"E",4200,31}}},
+    ["BloodSlash"]={"CrimsonSurge",215,true,50,{{"P",0,0}}},
+    ["Cyclone"]={"BloodCyclone",80,false,35,{{"P",0,0}}},
+    ["Rock"]={"Rock",0,true,54,{{"P",0,0}}},
+    ["Bubble"]={"Bubble",64,true,15,{{"P",50,15}}},
+    ["IceSpear"]={"IceSpear",118,true,40,{{"P",0,0}}},
+    ["WaterComing"]={"AbyssalRidge",140,true,12,{{"D",50,0}}},
+    ["windyp"]={"windyp",86,true,0,{{"P",250,80}}},
+    ["IceSlash"]={"IceSlash",118,true,67,{{"P",200,34}}},
+    ["CENTER"]={"GroundBones",118,false,0,{{"D",800,20}}},
+    ["ArdourBall2"]={"TrialOrbs",420,false,20,{{"P",0,0}}},
+    ["SpikeStabEff"]={"SpikeStabEff",75,false,0,{{"P",625,25}}},
+    ["Slash"]={"ArdourSlice",220,true,50,{{"P",0,0}}},
+    ["VengefulSlashes"]={"VengefulSlashes",183,true,25,{{"P",0,0}}},
+    ["SoulBeamPart"]={"SoulBeamPart",140,true,27,{{"P",550,27}}},
+    ["IceCircle"]={"IceSpike",75,true,0,{{"P",300,20}}},
+    ["ForgedBlade"]={"WindForgeMultiplying",210,true,70,{{"P",0,0}}},
+    ["CrystalLaser"]={"CrystalLaser",409,true,20,{{"P",0,0}}},
+    ["WindSlashProjectile"]={"WindBlade",134,true,52,{{"P",0,0}}},
+    ["MetalGatling2"]={"MetalGatling",53,true,0,{{"P",400,6}}},
+    ["Cannonball"]={"Cannonball",614,true,68,{{"D",0,0}}},
+    ["BoneSpear"]={"BoneSpear",657,true,102,{{"P",0,0}}},
+    ["ArrowModel_"]={"ArrowModel",96,true,50,{{"P",0,0}}},
+    ["WindKickBrick"]={"WindKickBrick",150,true,46,{{"P",0,0}}},
+    ["DukeBlast"]={"DukeBlast",431,true,15,{{"P",100,0}}},
+    ["ImpactIndicator"]={"ShadowMetero",161,true,0,{{"P",500,21}}},
+    ["MoonRing"]={"Trance",150,true,0,{{"P",800,71},{"P",1400,71},{"P",1100,71},{"P",2000,71},{"P",1700,71},{"P",2600,71},{"P",2300,71},{"P",3200,71},{"P",2900,71},{"P",3500,71}}},
+    ["ShadowShot"]={"DeepspindleProjectile",183,true,71,{{"P",0,0}}},
+    ["WaveMesh"]={"WaveMesh",603,true,24,{{"D",0,0}}},
+    ["WindSlashProjectileBig"]={"WindSlashProjectile",107,false,29,{{"P",150,0}}},
+    ["StaticBall"]={"StaticBall",150,false,31,{{"P",100,0}}},
+    ["SpearPartSplinter"]={"GrandSpark",258,true,71,{{"P",0,0}}},
+    ["Bullet"]={"Bullet",387,true,19,{{"P",0,0}}},
+    ["HitTendril"]={"HitTendril",204,false,16,{{"D",0,16}}},
+    ["IceBirdRed"]={"IceBirdRed",86,true,29,{{"P",0,0}}},
+    ["Ball"]={"FlameSentinel",80,true,13,{{"P",0,0}}},
+    ["Shard"]={"Shard",161,false,46,{{"B",0,0},{"E",900,76}}},
+    ["BluePart"]={"FlameBallistaBlue",506,true,40,{{"P",0,0}}},
+    ["WindSlashProjectileBigSnow"]={"SnowWindSlashProjectile",107,false,45,{{"P",0,0}}},
+    ["bigbell"]={"Bell",75,false,20,{{"D",200,27}}},
+    ["FireBullet"]={"FireBullet",210,true,20,{{"P",0,0}}},
+    ["BlueBall"]={"FlameSentinelAzure",80,true,13,{{"P",0,0}}},
+    ["BombCharge"]={"EthironBomb",2500,true,55,{{"P",0,0},{"P",400,0},{"P",200,0},{"P",800,0},{"P",600,0},{"P",1200,0},{"P",1000,0},{"P",1600,0},{"P",1400,0},{"P",2000,0},{"P",1800,0}}},
+    ["SpearPart2"]={"SpearPart2",215,true,80,{{"P",0,0}}},
+    ["SnareTrap"]={"SnareTrap",80,false,0,{{"P",630,18}}},
+    ["PerilousAttack"]={"PerilousAttack",140,false,0,{{"D",585,300}}},
+    ["BoulderProjectile"]={"BoulderProjectile",506,true,60,{{"D",0,0}}},
+    ["ChainwardenProjectile"]={"ChainwardenProjectile",129,true,33,{{"B",0,0},{"E",150,40}}},
+    ["SeekerOrb"]={"ShadowSeekers",247,false,2,{{"P",300,0}}},
+    ["Hitb"]={"FlameBallista",506,true,40,{{"P",0,0}}},
+    ["Iceberg"]={"Iceberg",129,false,40,{{"P",0,0}}},
+    ["SlotBall"]={"SlotBall",107,false,29,{{"P",0,0}}},
+    ["StarHail"]={"PaleBriarCrit",107,true,49,{{"P",120,40},{"P",500,40},{"P",250,40},{"P",1000,40},{"P",750,40},{"P",1500,40},{"P",1250,40},{"P",2000,40},{"P",1750,40},{"P",3500,40},{"P",3250,40},{"P",3000,40},{"P",2750,40},{"P",2500,40},{"P",2250,40}}},
+    ["sphereinner"]={"ScarletCannon",215,true,81,{{"B",0,0},{"E",1900,0}}},
+    ["GolemLaserCharge"]={"GolemBeam",107,false,0,{{"D",2300,25}}},
+    ["JumpClusterIndicator"]={"JumpClusterIndicator",204,false,0,{{"J",450,25}}},
+    ["ManiWindup"]={"ManiWindup",107,false,0,{{"P",400,300}}},
+    ["StringClusterIndicator"]={"StringClusterIndicator",204,false,0,{{"P",400,25}}},
+    ["MetalArmaSwing"]={"MetalArmament",53,false,0,{{"P",400,31}}},
+    ["CloneFollow"]={"Aircounter",107,false,0,{{"P",0,51}}},
+    ["lightningRepulseCast"]={"FerrymanReplusion",463,false,0,{{"D",0,68}}},
+    ["WindCarve"]={"WindCarve",150,false,18,{{"P",0,14}}},
+    ["SilentheartWarn"]={"SilentheartWarn",32,false,0,{{"B",250,300},{"E",400,300}}},
+    ["DodgePlsIndicator"]={"DodgePlsIndicator",204,false,0,{{"D",450,25}}},
+    ["GreatAxeLightning"]={"GreatAxeLightning",571,false,0,{{"P",700,32}}},
+    ["BlueStun"]={"Vent",53,false,0,{{"P",0,21}}},
+}
+AP.SOUNDS = {
+    ["186130717"]={"SpecialistStormStrike",1,{{"P",850,6}}},
+    ["108039156843653"]={"GrandWardensAxe",107,{{"P",200,29}}},
+    ["4953084421"]={"Glare",59,{{"P",300,50}}},
+    ["2198217232"]={"Iceberg",118,{{"P",280,60}}},
+    ["81227290036586"]={"GoldenSnapFire",32,{{"P",100,91}}},
+    ["127506023368507"]={"Bluster",64,{{"P",900,300}}},
+}
+do
+    local VK_F, VK_Q, VK_SPACE = 0x46, 0x51, 0x20
+    local active, queue, blocking = {}, {}, false
+    local canRead = nil   -- animations: nil = unknown, true / false after the first try
+    local lastHit = "-"
+    local partsSeen, soundsSeen = {}, {}
+    local worldCount = 0
+
+    local function keyDown(vk) pcall(function() keypress(vk) end) end
+    local function keyUp(vk) pcall(function() keyrelease(vk) end) end
+    local function tap(vk, ms)
+        keyDown(vk)
+        task.delay((ms or 70) / 1000, function() keyUp(vk) end)
+    end
+
+    local function posOf(inst)
+        local p = nil
+        pcall(function() p = inst.Position end)
+        if p then return p end
+        pcall(function() p = inst.HumanoidRootPart.Position end)
+        if p then return p end
+        pcall(function() p = inst.PrimaryPart.Position end)
+        return p
+    end
+
+    local function animId(track)
+        local id = nil
+        pcall(function() id = track.Animation.AnimationId end)
+        if type(id) ~= "string" then return nil end
+        return string.match(id, "(%d+)")
+    end
+
+    local function tracksOf(model)
+        local hum = model:FindFirstChild("Humanoid")
+        if not hum then return nil end
+        local tracks = nil
+        pcall(function() tracks = hum:GetPlayingAnimationTracks() end)
+        if type(tracks) ~= "table" then
+            tracks = nil
+            local an = hum:FindFirstChild("Animator")
+            if an then pcall(function() tracks = an:GetPlayingAnimationTracks() end) end
+        end
+        if type(tracks) ~= "table" then return nil end
+        return tracks
+    end
+
+    -- item = { at, kind, range, maxd, name, src (instance to measure from), near (radius, projectiles) }
+    local function run(item, myPos)
+        local tp = posOf(item.src)
+        if not tp or not myPos then return false end
+        local d = (tp - myPos).Magnitude
+        if item.near then
+            if d > item.near then return false end     -- projectile not here yet: keep waiting
+        else
+            local reach = (item.range > 0) and (item.range * 0.75 + 4) or ((item.maxd > 0) and item.maxd or 20)
+            if d > reach then return true end
+        end
+        if not item.near and d > (tonumber(cfg.apDist) or 30) then return true end
+        local k = item.kind
+        if k == "P" then
+            if not blocking then tap(VK_F, 70) end
+        elseif k == "D" then
+            if cfg.apDodge then tap(VK_Q, 60) elseif not blocking then tap(VK_F, 70) end
+        elseif k == "B" then
+            if cfg.apBlock then keyDown(VK_F); blocking = true end
+        elseif k == "E" then
+            if blocking then keyUp(VK_F); blocking = false end
+        elseif k == "J" then
+            if cfg.apDodge then tap(VK_SPACE, 60) end
+        end
+        lastHit = string.format("%s %s (%dm)", k, item.name, math.floor(d))
+        return true
+    end
+
+    local function schedule(start, t, src, isProjectile, hbMax)
+        local ping = (tonumber(cfg.apPing) or 0) / 1000
+        for _, a in ipairs(t.acts) do
+            local it = { at = start + a[2] / 1000 - ping, kind = a[1], range = a[3], maxd = t.maxd,
+                name = t.name, src = src, born = start }
+            -- a projectile with "when 0": parry when it actually reaches you
+            if isProjectile and a[2] == 0 then it.near = math.max(hbMax / 2, 6) + 4 end
+            table.insert(queue, it)
+        end
+    end
+
+    -- PARTS / EFFECTS: things that appear in workspace.Thrown (projectiles,
+    -- indicators). SOUNDS: attack sounds inside nearby characters.
+    local function scanWorld(me, myPos, now)
+        local thrown = workspace:FindFirstChild("Thrown")
+        local alive = {}
+        if thrown then
+            local kids = {}
+            pcall(function() kids = thrown:GetChildren() end)
+            for _, c in ipairs(kids) do
+                local n = nil
+                pcall(function() n = c.Name end)
+                local t = n and AP.PARTS[n]
+                if t then
+                    alive[c] = true
+                    if not partsSeen[c] then
+                        partsSeen[c] = true
+                        local p = posOf(c)
+                        if p and (p - myPos).Magnitude <= math.max(t[2], 60) + 20 then
+                            schedule(now, { name = t[1], maxd = t[2], acts = t[5] }, c, t[3], t[4])
+                        end
+                    end
+                end
+            end
+        end
+        for c in pairs(partsSeen) do if not alive[c] then partsSeen[c] = nil end end
+
+        -- sounds: only characters close by, a few times a second
+        if now >= (AP.nextSound or 0) then
+            AP.nextSound = now + 0.08
+            local live = workspace:FindFirstChild("Live")
+            local salive = {}
+            if live then
+                for _, m in ipairs(live:GetChildren()) do
+                    if m ~= me then
+                        local p = posOf(m)
+                        if p and (p - myPos).Magnitude <= 120 then
+                            local desc = {}
+                            pcall(function() desc = m:GetDescendants() end)
+                            for i, s in ipairs(desc) do
+                                if i > 400 then break end
+                                local cls = nil
+                                pcall(function() cls = s.ClassName end)
+                                if cls == "Sound" then
+                                    local sid = nil
+                                    pcall(function() sid = string.match(s.SoundId, "(%d+)") end)
+                                    local t = sid and AP.SOUNDS[sid]
+                                    if t then
+                                        local playing = true
+                                        pcall(function() playing = s.Playing end)
+                                        if playing ~= false then
+                                            salive[s] = true
+                                            if not soundsSeen[s] then
+                                                soundsSeen[s] = true
+                                                local tpos = nil
+                                                pcall(function() tpos = s.TimePosition end)
+                                                schedule(now - (tonumber(tpos) or 0), { name = t[1], maxd = t[2], acts = t[3] }, m, false, 0)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            for s in pairs(soundsSeen) do if not salive[s] then soundsSeen[s] = nil end end
+        end
+    end
+
+    local function scanAnims(me, myPos, now, live)
+        if canRead == false then return 0 end
+        local maxD = (tonumber(cfg.apDist) or 30) + 10
+        local ping = (tonumber(cfg.apPing) or 0) / 1000
+        local seen, watched = {}, 0
+        for _, model in ipairs(live:GetChildren()) do
+            if model ~= me then
+                local isPlayer = Players:FindFirstChild(model.Name) ~= nil
+                if isPlayer or cfg.apMobs then
+                    local p = posOf(model)
+                    if p and (p - myPos).Magnitude <= maxD then
+                        watched = watched + 1
+                        local tracks = tracksOf(model)
+                        if tracks then
+                            canRead = true
+                            for _, tr in ipairs(tracks) do
+                                local id = animId(tr)
+                                local t = id and AP.T[id]
+                                if t then
+                                    local key = model.Name .. ":" .. id
+                                    seen[key] = true
+                                    local pos = nil
+                                    pcall(function() pos = tr.TimePosition end)
+                                    local start = now - (tonumber(pos) or 0)
+                                    if not active[key] or math.abs(active[key] - start) > 0.25 then
+                                        active[key] = start
+                                        schedule(start, { name = t[1], maxd = t[2], acts = t[3] }, model, false, 0)
+                                    end
+                                end
+                            end
+                        elseif canRead == nil then
+                            canRead = false
+                        end
+                    end
+                end
+            end
+        end
+        for key in pairs(active) do
+            if not seen[key] then active[key] = nil end
+        end
+        return watched
+    end
+
+    local function step()
+        if KB.pressed("dw_apkey", cfg.apKey) then
+            cfg.apOn = not cfg.apOn
+            SetV("dw_ap", cfg.apOn)
+            pcall(function() notify(cfg.apOn and "Auto Parry ON" or "Auto Parry OFF", "Auto Parry", 2) end)
+        end
+        if not cfg.apOn then
+            if blocking then keyUp(VK_F); blocking = false end
+            AP.status = "Off"
+            queue = {}
+            return
+        end
+        local live = workspace:FindFirstChild("Live")
+        local me = live and live:FindFirstChild(LocalPlayer.Name)
+        local myPos = me and posOf(me)
+        if not myPos then AP.status = "ON (no character)"; return end
+        local now = tick()
+        pcall(scanWorld, me, myPos, now)
+        local watched = scanAnims(me, myPos, now, live)
+        local keep = {}
+        for _, item in ipairs(queue) do
+            if now >= item.at then
+                local alive = false
+                pcall(function() alive = item.src.Parent ~= nil end)
+                if alive and now - item.at < (item.near and 4 or 0.3) then
+                    local ok, done = pcall(run, item, myPos)
+                    if ok and not done then table.insert(keep, item) end
+                end
+            else
+                table.insert(keep, item)
+            end
+        end
+        queue = keep
+        AP.status = string.format("ON - %s | last: %s",
+            canRead == false and ("parts/sounds only (" .. worldCount .. " attacks)") or ("watching " .. watched),
+            lastHit)
+    end
+
+    -- AP Test: can Matcha see animations, and can it press keys?
+    function AP.test()
+        task.spawn(function()
+            local out = { "DW AP test " .. os.date() }
+            table.insert(out, "keypress: " .. type(keypress) .. "   keyrelease: " .. type(keyrelease))
+            local live = workspace:FindFirstChild("Live")
+            local me = live and live:FindFirstChild(LocalPlayer.Name)
+            local okH, resH = pcall(function() return me.Humanoid:GetPlayingAnimationTracks() end)
+            table.insert(out, "you: Humanoid tracks " .. (okH and type(resH) or ("ERR " .. tostring(resH))))
+            local th = workspace:FindFirstChild("Thrown")
+            local n = 0
+            if th then
+                for _, c in ipairs(th:GetChildren()) do
+                    n = n + 1
+                    if AP.PARTS[c.Name] then table.insert(out, "Thrown has a known attack part: " .. c.Name) end
+                end
+            end
+            table.insert(out, "Thrown children: " .. n)
+            pcall(function() writefile("dw_aptest.txt", table.concat(out, "\n")) end)
+            for _, l in ipairs(out) do print("[DW AP] " .. l) end
+            pcall(function() notify("Wrote dw_aptest.txt", "AP Test", 5) end)
+        end)
+    end
+
+    ---------------------------------------------------------------
+    -- AP MEMORY SCAN (option 2, step 1)
+    -- Matcha can't call GetPlayingAnimationTracks, but it can read memory.
+    -- Every playing track points at the Animation object it plays. So:
+    -- collect the memory addresses of every Animation object, then walk
+    -- pointers out from your Animator until one of those addresses turns
+    -- up. The chain of offsets it took = where Roblox keeps playing tracks.
+    ---------------------------------------------------------------
+    local function rdInt(a)
+        local ok, v = pcall(function() return memory_read("int", a) end)
+        if ok and type(v) == "number" then return v end
+        return nil
+    end
+    local function rdPtr(a)
+        local lo, hi = rdInt(a), rdInt(a + 4)
+        if not lo or not hi then return nil end
+        if lo < 0 then lo = lo + 4294967296 end
+        if hi < 0 then hi = hi + 4294967296 end
+        return hi * 4294967296 + lo
+    end
+    local function looksPtr(v) return v and v > 0x10000 and v < 0x7FFFFFFFFFFF and v % 8 == 0 end
+
+    function AP.memScan()
+        task.spawn(function()
+            local out = { "DW AP memory scan " .. os.date(), "(stand still or walk while it runs - your idle/walk animation is what it looks for)" }
+            local function say(s) table.insert(out, s); print("[DW APmem] " .. s) end
+            local live = workspace:FindFirstChild("Live")
+            local me = live and live:FindFirstChild(LocalPlayer.Name)
+            local hum = me and me:FindFirstChild("Humanoid")
+            local animator = hum and hum:FindFirstChild("Animator")
+            local base = nil
+            pcall(function() base = animator.Address end)
+            if not base then say("no Animator / no Address - stopping"); pcall(function() writefile("dw_apmem.txt", table.concat(out, "\n")) end); return end
+            say(string.format("Animator address 0x%X", base))
+            pcall(function() notify("AP memory scan running (can take ~30s) - keep moving", "AP Memory", 6) end)
+
+            -- every Animation object we can find
+            local anims, count = {}, 0
+            local roots = { game:GetService("ReplicatedStorage"), me, workspace:FindFirstChild("Live") }
+            for _, r in ipairs(roots) do
+                local desc = {}
+                pcall(function() desc = r:GetDescendants() end)
+                for i, d in ipairs(desc) do
+                    if i % 500 == 0 then task.wait() end
+                    local cls = nil
+                    pcall(function() cls = d.ClassName end)
+                    if cls == "Animation" then
+                        local a, id = nil, "?"
+                        pcall(function() a = d.Address end)
+                        pcall(function() id = d.AnimationId end)
+                        if a and not anims[a] then anims[a] = { id = id, name = d.Name }; count = count + 1 end
+                    end
+                end
+            end
+            say("Animation objects found: " .. count)
+            if count == 0 then pcall(function() writefile("dw_apmem.txt", table.concat(out, "\n")) end); return end
+
+            -- walk pointers out from the Animator (depth 4, budget of reads)
+            local SIZES = { [0] = 0x600, 0x200, 0x200, 0x200 }
+            local visited = { [base] = true }
+            local queue = { { base, 0, "Animator" } }
+            local qi, reads, hits = 1, 0, 0
+            local BUDGET = 400000
+            while qi <= #queue and reads < BUDGET and hits < 40 do
+                local node = queue[qi]
+                qi = qi + 1
+                local addr, depth, path = node[1], node[2], node[3]
+                for off = 0, SIZES[depth], 8 do
+                    local v = rdPtr(addr + off)
+                    reads = reads + 2
+                    if reads % 3000 == 0 then task.wait() end
+                    if looksPtr(v) then
+                        local p2 = path .. string.format("+0x%X", off)
+                        local hit = anims[v]
+                        if hit then
+                            hits = hits + 1
+                            say(string.format("HIT  %s -> Animation '%s' %s", p2, tostring(hit.name), tostring(hit.id)))
+                        elseif depth < 3 and not visited[v] then
+                            visited[v] = true
+                            table.insert(queue, { v, depth + 1, p2 .. " ->" })
+                        end
+                    end
+                end
+            end
+            say(string.format("done: %d reads, %d nodes, %d hits", reads, qi - 1, hits))
+            if hits == 0 then say("no hits - try again while walking, or send this file anyway") end
+            pcall(function() writefile("dw_apmem.txt", table.concat(out, "\n")) end)
+            pcall(function() notify("Wrote dw_apmem.txt - send it to me (" .. hits .. " hits)", "AP Memory", 8) end)
+        end)
+    end
+
+    local n = 0
+    for _ in pairs(AP.T) do n = n + 1 end
+    AP.count = n
+    for _ in pairs(AP.PARTS) do worldCount = worldCount + 1 end
+    for _ in pairs(AP.SOUNDS) do worldCount = worldCount + 1 end
+    AP.worldCount = worldCount
+
+    task.spawn(function()
+        while true do
+            local ok, err = pcall(step)
+            if not ok then report("autoparry", err) end
+            task.wait()
+        end
+    end)
+end
+
+
+-------------------------------
+-- NOCLIP v2 (replaces v7, which never worked)
+-- Your self-test showed the character has "RootCollider" and "Hull" parts -
+-- those are what hit walls (Deepwoken uses a ControllerManager). v7 only
+-- turned off Torso/Head/HumanoidRootPart. This turns collision off on EVERY
+-- part of your character, every frame, and never moves you itself: you just
+-- walk through walls at normal speed. No teleports = nothing to jitter.
+-- Optional: Space / Shift to float up / down (smooth, velocity-based).
+-------------------------------
+local NC2 = { on = false, status = "Off" }
+do
+    local PARTC = { Part = true, MeshPart = true, UnionOperation = true }
+    local parts, partsAt, saved = {}, 0, {}
+    local K_SPACE, K_SHIFT = 0x20, 0xA0
+    local vy = 0
+
+    local function me()
+        local live = workspace:FindFirstChild("Live")
+        return live and live:FindFirstChild(LocalPlayer.Name)
+    end
+
+    local function collect(char)
+        local list = {}
+        local desc = {}
+        pcall(function() desc = char:GetDescendants() end)
+        for _, d in ipairs(desc) do
+            local cls = nil
+            pcall(function() cls = d.ClassName end)
+            if PARTC[cls] then table.insert(list, d) end
+        end
+        -- v31: the character's "Hull" ObjectValue points at a collision part
+        -- that lives OUTSIDE the character model - every body part was already
+        -- CanCollide=false in your dump, so that hull is what hits walls.
+        -- ControllerManager.RootPart is checked too for the same reason.
+        local extra = {}
+        pcall(function() table.insert(extra, char.Hull.Value) end)
+        pcall(function() table.insert(extra, char.ControllerManager.RootPart) end)
+        for _, p in ipairs(extra) do
+            local cls = nil
+            pcall(function() cls = p.ClassName end)
+            if PARTC[cls] then
+                table.insert(list, p)
+                NC2.hull = p
+                local kids = {}
+                pcall(function() kids = p:GetDescendants() end)
+                for _, k in ipairs(kids) do
+                    local kc = nil
+                    pcall(function() kc = k.ClassName end)
+                    if PARTC[kc] then table.insert(list, k) end
+                end
+            end
+        end
+        return list
+    end
+
+    local function off()
+        for _, p in ipairs(parts) do
+            pcall(function() p.CanCollide = false end)
+        end
+    end
+
+    local function restore()
+        for p, v in pairs(saved) do
+            pcall(function() p.CanCollide = v end)
+        end
+        saved = {}
+        parts = {}
+    end
+
+    local function kd(k)
+        local d = false
+        pcall(function() d = iskeypressed(k) end)
+        return d
+    end
+
+    local lastT = tick()
+    local function frame()
+        local now = tick()
+        local dt = clamp(now - lastT, 0, 0.1)
+        lastT = now
+        if KB.pressed("dw_nc2key", cfg.nc2Key) then
+            cfg.nc2 = not cfg.nc2
+            SetV("dw_nc2", cfg.nc2)
+            pcall(function() notify(cfg.nc2 and "Noclip ON" or "Noclip OFF", "Noclip", 2) end)
+        end
+        if not cfg.nc2 then
+            if NC2.on then NC2.on = false; restore() end
+            NC2.status = "Off"
+            return
+        end
+        local char = me()
+        if not char then NC2.status = "ON (no character)"; return end
+        if not NC2.on or now > partsAt then
+            -- (re)collect parts once a second: armor / tools get added
+            parts = collect(char)
+            partsAt = now + 1
+            for _, p in ipairs(parts) do
+                if saved[p] == nil then
+                    local v = true
+                    pcall(function() v = p.CanCollide end)
+                    saved[p] = v
+                end
+            end
+            NC2.on = true
+        end
+        off()
+
+        if cfg.nc2Fly then
+            local root = char:FindFirstChild("HumanoidRootPart")
+            local vel = nil
+            pcall(function() vel = root.AssemblyLinearVelocity end)
+            if vel and type(vel.X) == "number" then
+                local want = 0
+                local sp = clamp(tonumber(cfg.nc2Speed) or 25, 5, 80)
+                if kd(K_SPACE) then want = sp elseif kd(K_SHIFT) then want = -sp end
+                vy = vy + (want - vy) * clamp(dt * 12, 0, 1)   -- eased, no snapping
+                pcall(function() root.AssemblyLinearVelocity = Vector3.new(vel.X, vy, vel.Z) end)
+                NC2.status = string.format("ON - walk through walls | float %d", math.floor(vy))
+                return
+            end
+        end
+        local hn = "no hull found"
+        if NC2.hull then pcall(function() hn = "hull: " .. NC2.hull:GetFullName() end) end
+        NC2.status = string.format("ON - walk through walls (%d parts, %s)", #parts, hn)
+    end
+
+    -- EXPLORER DUMP: your whole character as a tree (like Dex), with every
+    -- part's CanCollide, so we can see exactly what still hits walls
+    function NC2.explore()
+        task.spawn(function()
+            local char = me()
+            local out = { "DW character explorer " .. os.date() }
+            if not char then table.insert(out, "no character") else
+                local function walk(inst, depth)
+                    if #out > 600 then return end
+                    local n, cls = "?", "?"
+                    pcall(function() n = inst.Name end)
+                    pcall(function() cls = inst.ClassName end)
+                    local extra = ""
+                    if PARTC[cls] then
+                        local cc, sz = nil, nil
+                        pcall(function() cc = inst.CanCollide end)
+                        pcall(function() sz = inst.Size end)
+                        extra = "  CanCollide=" .. tostring(cc) .. (sz and string.format("  size %.1f,%.1f,%.1f", sz.X, sz.Y, sz.Z) or "")
+                    end
+                    table.insert(out, string.rep("  ", depth) .. n .. " [" .. cls .. "]" .. extra)
+                    local kids = {}
+                    pcall(function() kids = inst:GetChildren() end)
+                    for _, k in ipairs(kids) do walk(k, depth + 1) end
+                end
+                walk(char, 0)
+            end
+            pcall(function() writefile("dw_char.txt", table.concat(out, "\n")) end)
+            pcall(function() notify("Wrote dw_char.txt (" .. #out .. " lines)", "Explorer", 5) end)
+        end)
+    end
+
+    -- both before physics (Stepped) and every frame, so collision is off
+    -- by the time the engine checks it
+    pcall(function()
+        RunService.Stepped:Connect(function()
+            if cfg.nc2 and NC2.on then pcall(off) end
+        end)
+    end)
+    pcall(function()
+        RunService.RenderStepped:Connect(function()
+            local ok, err = pcall(frame)
+            if not ok then report("noclip2", err) end
+        end)
+    end)
+end
+
+
+-------------------------------
+-- MEMORY AUTO PARRY (experimental)
+-- Matcha can't call GetPlayingAnimationTracks, but your memory scan found
+-- the animations: Animator+0x4A0 -> lists that point at Animation objects.
+-- That list holds every LOADED animation, not only playing ones, so this
+-- watches each entry's numbers right after the pointer: when an animation
+-- starts playing its timer/weight values start moving. "Moved after being
+-- still" = it just started -> use that attack's timing from truth.txt.
+-- "Watch my animations" records what changes so the guess can be fixed.
+-------------------------------
+local APM = { status = "Off" }
+do
+    local VK_F, VK_Q = 0x46, 0x51
+    local anims, animCount, indexing = {}, 0, false   -- [Animation address] = name
+    local byName = {}
+    for _, t in pairs(AP.T) do byName[string.lower(t[1])] = t end
+    local targets = {}     -- [model] = { entries, refreshAt, state = {[slot] = {sig, still}} }
+    local queue = {}
+    local lastHit, lastSeen = "-", "-"
+
+    local function rdInt(a)
+        local ok, v = pcall(function() return memory_read("int", a) end)
+        if ok and type(v) == "number" then return v end
+        return nil
+    end
+    local function rdPtr(a)
+        local lo, hi = rdInt(a), rdInt(a + 4)
+        if not lo or not hi then return nil end
+        if lo < 0 then lo = lo + 4294967296 end
+        if hi < 0 then hi = hi + 4294967296 end
+        return hi * 4294967296 + lo
+    end
+    local function rdF(a)
+        local ok, v = pcall(function() return memory_read("float", a) end)
+        if ok and type(v) == "number" and v == v and math.abs(v) < 1e5 then return v end
+        return nil
+    end
+    local function looksPtr(v) return v and v > 0x10000 and v < 0x7FFFFFFFFFFF and v % 8 == 0 end
+
+    local function indexAnims()
+        if indexing or animCount > 0 then return end
+        indexing = true
+        task.spawn(function()
+            local roots = { game:GetService("ReplicatedStorage"), workspace:FindFirstChild("Live") }
+            for _, r in ipairs(roots) do
+                local desc = {}
+                pcall(function() desc = r:GetDescendants() end)
+                for i, d in ipairs(desc) do
+                    if i % 400 == 0 then task.wait() end
+                    local cls = nil
+                    pcall(function() cls = d.ClassName end)
+                    if cls == "Animation" then
+                        local a, n = nil, "?"
+                        pcall(function() a = d.Address end)
+                        pcall(function() n = d.Name end)
+                        if a and not anims[a] then anims[a] = n; animCount = animCount + 1 end
+                    end
+                end
+            end
+            indexing = false
+        end)
+    end
+
+    -- every loaded-animation slot of one Animator: { slot = address of the pointer, name }
+    local function entriesOf(animator)
+        local base = nil
+        pcall(function() base = animator.Address end)
+        if not base then return {} end
+        local p = rdPtr(base + 0x4A0)
+        if not looksPtr(p) then return {} end
+        local list, seen = {}, {}
+        for off = 0x40, 0x200, 0x10 do
+            local c = rdPtr(p + off)
+            if looksPtr(c) and not seen[c] then
+                seen[c] = true
+                for o = 0, 0x200, 8 do
+                    local v = rdPtr(c + o)
+                    local n = v and anims[v]
+                    if n then table.insert(list, { slot = c + o, name = n }) end
+                end
+            end
+        end
+        return list
+    end
+
+    -- the numbers right after the pointer, folded into one value
+    local function sig(slot)
+        local s = 0
+        for o = 0x8, 0x48, 4 do
+            local f = rdF(slot + o)
+            if f then s = s + f * (o / 4) end
+        end
+        return s
+    end
+    local function floats(slot)
+        local t = {}
+        for o = 0x8, 0x48, 4 do
+            local f = rdF(slot + o)
+            table.insert(t, f and string.format("%.2f", f) or "-")
+        end
+        return table.concat(t, " ")
+    end
+
+    local function animatorOf(model)
+        local a = nil
+        pcall(function() a = model.Humanoid.Animator end)
+        return a
+    end
+    local function rootPos(model)
+        local p = nil
+        pcall(function() p = model.HumanoidRootPart.Position end)
+        return p
+    end
+
+    local function started(model, name, now)
+        lastSeen = name
+        local t = byName[string.lower(name)]
+        if not t then return end
+        local ping = (tonumber(cfg.apPing) or 0) / 1000
+        for _, a in ipairs(t[3]) do
+            table.insert(queue, { at = now + a[2] / 1000 - ping, kind = a[1], range = a[3], maxd = t[2], name = t[1], model = model })
+        end
+    end
+
+    local function step()
+        if not (cfg.apOn and cfg.apMem) then APM.status = "Off"; queue = {}; return end
+        indexAnims()
+        if animCount == 0 then APM.status = "indexing animations..."; return end
+        local live = workspace:FindFirstChild("Live")
+        local me = live and live:FindFirstChild(LocalPlayer.Name)
+        local myPos = me and rootPos(me)
+        if not myPos then return end
+        local now = tick()
+        local maxD = (tonumber(cfg.apDist) or 30) + 10
+        local alive, watched = {}, 0
+        for _, m in ipairs(live:GetChildren()) do
+            local p = (m ~= me) and rootPos(m)
+            if p and (p - myPos).Magnitude <= maxD then
+                local isPlayer = Players:FindFirstChild(m.Name) ~= nil
+                if isPlayer or cfg.apMobs then
+                    alive[m] = true
+                    watched = watched + 1
+                    local tg = targets[m]
+                    if not tg or now > tg.refreshAt then
+                        local an = animatorOf(m)
+                        tg = { entries = an and entriesOf(an) or {}, refreshAt = now + 2, state = tg and tg.state or {} }
+                        targets[m] = tg
+                    end
+                    for _, e in ipairs(tg.entries) do
+                        local s = sig(e.slot)
+                        local st = tg.state[e.slot]
+                        if not st then
+                            tg.state[e.slot] = { sig = s, still = now }
+                        elseif math.abs(s - st.sig) > 0.01 then
+                            -- moved: if it had been still for a bit, it just started
+                            if now - st.still > 0.35 then started(m, e.name, now) end
+                            st.sig, st.still = s, now
+                        end
+                    end
+                end
+            end
+        end
+        for m in pairs(targets) do if not alive[m] then targets[m] = nil end end
+
+        local keep = {}
+        for _, it in ipairs(queue) do
+            if now >= it.at then
+                if now - it.at < 0.3 then
+                    local tp = rootPos(it.model)
+                    local d = tp and (tp - myPos).Magnitude or 1e9
+                    local reach = (it.range > 0) and (it.range * 0.75 + 4) or ((it.maxd > 0) and it.maxd or 20)
+                    if d <= reach and d <= (tonumber(cfg.apDist) or 30) then
+                        if it.kind == "D" and cfg.apDodge then
+                            pcall(function() keypress(VK_Q) end)
+                            task.delay(0.06, function() pcall(function() keyrelease(VK_Q) end) end)
+                        elseif it.kind == "P" or it.kind == "D" then
+                            pcall(function() keypress(VK_F) end)
+                            task.delay(0.07, function() pcall(function() keyrelease(VK_F) end) end)
+                        end
+                        lastHit = string.format("%s %s (%dm)", it.kind, it.name, math.floor(d))
+                    end
+                end
+            else
+                table.insert(keep, it)
+            end
+        end
+        queue = keep
+        APM.status = string.format("ON (memory) - %d anims indexed, watching %d | saw: %s | parried: %s",
+            animCount, watched, lastSeen, lastHit)
+    end
+
+    -- WATCH: 8 seconds of your own animations. Attack / use a mantra while it
+    -- runs. Logs which entries change and their numbers, so the "playing"
+    -- signal can be pinned down exactly.
+    function APM.watch()
+        task.spawn(function()
+            indexAnims()
+            local t0 = tick()
+            while animCount == 0 and tick() - t0 < 20 do task.wait(0.2) end
+            local live = workspace:FindFirstChild("Live")
+            local me = live and live:FindFirstChild(LocalPlayer.Name)
+            local an = me and animatorOf(me)
+            local out = { "DW AP watch " .. os.date(), "animations indexed: " .. animCount }
+            if not an then table.insert(out, "no Animator") else
+                local entries = entriesOf(an)
+                table.insert(out, "entries found: " .. #entries)
+                local last = {}
+                for _, e in ipairs(entries) do last[e.slot] = floats(e.slot) end
+                pcall(function() notify("Watching for 8s - attack / use a mantra now!", "AP Watch", 4) end)
+                local start = tick()
+                while tick() - start < 8 do
+                    for _, e in ipairs(entries) do
+                        local f = floats(e.slot)
+                        if f ~= last[e.slot] then
+                            table.insert(out, string.format("%5.2fs  %-22s %s", tick() - start, e.name, f))
+                            last[e.slot] = f
+                        end
+                    end
+                    if #out > 1500 then break end
+                    task.wait(0.03)
+                end
+            end
+            pcall(function() writefile("dw_apwatch.txt", table.concat(out, "\n")) end)
+            pcall(function() notify("Wrote dw_apwatch.txt (" .. #out .. " lines)", "AP Watch", 6) end)
+        end)
+    end
+
+    task.spawn(function()
+        while true do
+            local ok, err = pcall(step)
+            if not ok then report("apmem", err) end
+            task.wait(0.03)
+        end
+    end)
+end
+
 -------------------------------
 -- UI (runs every frame)
 -------------------------------
@@ -4103,15 +5801,15 @@ local configNames = {}
 
 local CONFIG_IDS = {
     "dw_esp", "dw_mobesp", "dw_showhp", "dw_showdist", "dw_showuser", "dw_hpcolorname",
-    "dw_bardist", "dw_playerdist", "dw_mobdist", "dw_maxdraw", "dw_smooth2", "dw_smoothamt",
+    "dw_bardist", "dw_playerdist", "dw_mobdist", "dw_maxdraw", "dw_smooth2", "dw_smoothamt", "dw_smooth3", "dw_smoothamt2",
     "dw_artifact", "dw_artdist", "dw_artalert", "dw_chest", "dw_npcesp", "dw_miscobj", "dw_ingred", "dw_objdist",
     "dw_nearby", "dw_prox", "dw_proxdist", "dw_mods", "dw_bigwarn",
     "dw_exphp", "dw_friends", "dw_exphpms",
-    "dw_cyber", "dw_boxes", "dw_showhpnum", "dw_hppctonly", "dw_nofall", "dw_nofallsink", "dw_nofallkey",
+    "dw_cyber", "dw_boxes", "dw_perf", "dw_stacklabels", "dw_espfps", "dw_eventesp", "dw_eventnew", "dw_eventalert", "dw_nearbycircle", "dw_radarsize", "dw_showhpnum", "dw_hppctonly", "dw_nofall", "dw_nofallsink", "dw_nofallkey",
     "dw_tpspeed", "dw_tpstopkey",
-    "dw_nofallmode", "dw_nofallcap2", "dw_nofalldelay2", "dw_nofallcatch", "dw_nofallbreak", "dw_boat", "dw_boatmult", "dw_boatkey", "dw_menukey",
+    "dw_nofallmode", "dw_nofallcap2", "dw_nofalldelay2", "dw_nofallcatch", "dw_nofallbreak", "dw_boat", "dw_boatmult", "dw_boatkey", "dw_ap", "dw_apkey", "dw_apping", "dw_apdist", "dw_apmobs", "dw_apdodge", "dw_apblock", "dw_nc2", "dw_nc2key", "dw_nc2fly", "dw_nc2speed", "dw_apmem", "dw_menukey",
     "dw_parry", "dw_parrykey", "dw_parrywin", "dw_parrycd", "dw_parryy", "dw_parryreset", "dw_parryreseton", "dw_rechotkey",
-    "dw_refresh", "dw_status", "dw_autoload", "dw_camgap",
+    "dw_refresh", "dw_status", "dw_status2", "dw_autoload", "dw_camgap",
     "dw_talenttrack", "dw_talentnotify", "dw_talentcards", "dw_talentpanel", "dw_cardyoff",
     "dw_buildlink", "dw_talentignore",
     "dw_speed", "dw_speedmode", "dw_speedmult", "dw_speedkey", "dw_speedkeyname", "dw_stunkeyname",
@@ -4754,6 +6452,8 @@ local function oldMatchaTab(tab)
     esp:Tip("Turn OFF Matcha's own ESP (Visuals tab) or both draw on top of each other")
     S(esp, "ESP", "dw_bardist", "HP Bar Radius", 25, 1000, 200)
     S(esp, "ESP", "dw_maxdraw", "Max ESP Drawn (closest)", 5, 80, 30)
+    S(esp, "ESP", "dw_espfps", "ESP FPS cap (144 = no cap)", 20, 144, 60)
+    T(esp, "ESP", "dw_stacklabels", "Stack overlapping labels", false)
     T(esp, "ESP", "dw_smooth2", "Smooth ESP (adds a little delay)", false)
     S(esp, "ESP", "dw_smoothamt", "Smoothing Speed", 3, 30, 12)
     esp:Tip("Leave OFF for labels that stick to targets. Higher speed = less delay")
@@ -4775,6 +6475,10 @@ local function oldMatchaTab(tab)
     T(obj, "Object ESP", "dw_npcesp", "NPC ESP (shops / quests)", false)
     P(obj, "Object ESP", "npcesp")
     T(obj, "Object ESP", "dw_miscobj", "Campfires / Bags / Meteors", false)
+    T(obj, "Object ESP", "dw_eventesp", "World / Sea Event ESP", true)
+    T(obj, "Object ESP", "dw_eventnew", "Flag NEW unknown world objects (EVENT?)", true)
+    T(obj, "Object ESP", "dw_eventalert", "Notify when an event spawns", true)
+    obj:Button("Event Scan (writes dw_events.txt)", function() EV.scan() end)
     T(obj, "Object ESP", "dw_ingred", "Ingredient ESP", false)
     P(obj, "Object ESP", "ingred")
     S(obj, "Object ESP", "dw_objdist", "Object Distance", 100, 5000, 1500)
@@ -5380,6 +7084,8 @@ do
         W.toggle("dw_mobesp", "Mob ESP", false)
         W.slider("dw_mobdist", "Mob Distance", 50, 5000, 1000, 50, "m")
         W.slider("dw_maxdraw", "Max Drawn (closest)", 5, 80, 30)
+        W.slider("dw_espfps", "ESP FPS cap (144 = no cap)", 20, 144, 60)
+        W.toggle("dw_stacklabels", "Stack overlapping labels", false)
         W.section("Labels")
         W.toggle("dw_showhp", "Show HP (bar + %)", true)
         W.toggle("dw_showhpnum", "Show HP numbers (643/700)", false)
@@ -5390,11 +7096,12 @@ do
         W.slider("dw_bardist", "HP Bar Radius", 25, 1000, 200, 25, "m")
         W.section("Look")
         W.toggle("dw_cyber", "Cyberpunk theme", true)
-        W.toggle("dw_boxes", "Outline box", false)
-        W.toggle("dw_status", "Status line (top)", true)
+        W.toggle("dw_boxes", "Box ESP (any theme)", false)
+        W.toggle("dw_perf", "Performance mode (more FPS, a bit less smooth)", false)
+        W.toggle("dw_status2", "Top status line (DW | Live | ESP drawn...)", false)
         W.section("Tracking")
-        W.toggle("dw_smooth2", "Smooth ESP (adds a little delay)", false)
-        W.slider("dw_smoothamt", "Smoothing Speed", 3, 30, 12)
+        W.toggle("dw_smooth3", "Smooth ESP (no jitter)", true)
+        W.slider("dw_smoothamt2", "Smoothing speed (higher = snappier)", 5, 40, 22)
         W.slider("dw_camgap", "Use camera if body is further than", 20, 500, 80, 10, "m")
         W.slider("dw_refresh", "Data refresh", 100, 1000, 250, 50, "ms")
         W.button("Refresh Mob / Player ESP", function() RS.refreshEsp() end)
@@ -5409,6 +7116,11 @@ do
         W.toggle("dw_chest", "Chest ESP", false)
         W.toggle("dw_npcesp", "NPC ESP (shops / quests)", false)
         W.toggle("dw_miscobj", "Campfires / bags / meteors", false)
+        W.section("World / sea events")
+        W.toggle("dw_eventesp", "World / Sea Event ESP", true)
+        W.toggle("dw_eventnew", "Flag NEW unknown world objects (EVENT?)", true)
+        W.toggle("dw_eventalert", "Notify when an event spawns", true)
+        W.button("Event Scan (writes dw_events.txt)", function() EV.scan() end)
         W.toggle("dw_ingred", "Ingredient ESP", false)
         W.slider("dw_objdist", "Object Distance", 100, 5000, 1500, 50, "m")
         W.button("Refresh Object ESP", function() RS.refreshObjects() end)
@@ -5446,7 +7158,9 @@ do
         W.label(#staffList > 0 and ("STAFF HERE: " .. #staffList) or "No known staff right now",
             #staffList > 0 and C.pink or C.dim)
         W.section("Nearby")
-        W.toggle("dw_nearby", "Nearby players box", false)
+        W.toggle("dw_nearby", "Nearby players (radar / box)", false)
+        W.toggle("dw_nearbycircle", "Show as a circle radar (names + HP only)", true)
+        W.slider("dw_radarsize", "Radar size", 60, 220, 110, 5, "px")
         W.toggle("dw_prox", "Proximity notify", false)
         W.slider("dw_proxdist", "Nearby Distance", 100, 20000, 1000, 100, "m")
         W.section("Friends HP export (for Screen Macro)")
@@ -5495,6 +7209,15 @@ do
         W.label("Flight (F1) isn't fought any more", C.dim)
         W.label("Status: " .. tostring(SPD.fallStatus), C.cyan)
         W.button("Fall debug: save game's fall code", function() SPD.dumpFallCode() end)
+        W.section("Noclip (new)")
+        W.toggle("dw_nc2", "Noclip (walk through walls)", false)
+        W.key("dw_nc2key", "Toggle key")
+        W.toggle("dw_nc2fly", "Float with Space / Shift", false)
+        W.slider("dw_nc2speed", "Float speed", 5, 80, 25, 1, "/s")
+        W.label("Status: " .. tostring(NC2.status), C.cyan)
+        W.label("Collision off on every body part. Never teleports you = no jitter")
+        W.button("Explorer: dump my character (dw_char.txt)", function() NC2.explore() end)
+        W.label("Turn OFF Matcha's own No-Clip while using this", C.dim)
         W.section("Boat speed")
         W.toggle("dw_boat", "Boat speed", false)
         W.key("dw_boatkey", "Toggle key")
@@ -5512,14 +7235,10 @@ do
     page("TELEPORTS", function()
         W.label("Teleport: " .. tostring(TP.status), C.yellow)
         W.button("STOP TELEPORT", function() TP.stop("Stopped") end, true)
-        W.slider("dw_tpspeed", "Travel speed", 20, 600, 120, 10, "/s")
         W.key("dw_tpstopkey", "Stop key")
-        W.section("Places")
+        W.section("Places (instant)")
         for _, p in ipairs(TP.presets) do
-            W.buttons({
-                { "Travel: " .. p.name, function() TP.go(p.name, p.pos, p.part, "travel") end },
-                { "Instant", function() TP.go(p.name, p.pos, p.part, "instant") end },
-            })
+            W.button("Instant: " .. p.name, function() TP.go(p.name, p.pos, p.part, "instant") end)
         end
         W.section("Game areas")
         W.button("Scan game areas", function() TP.scanAreas() end)
@@ -5527,10 +7246,7 @@ do
         for _, a in ipairs(TP.areas) do table.insert(an, a.name) end
         local ai = W.pick("area", "Area", an)
         local area = TP.areas[ai]
-        W.buttons({
-            { "Travel", function() if area then TP.go(area.name, area.pos, nil, "travel") end end },
-            { "Instant", function() if area then TP.go(area.name, area.pos, nil, "instant") end end },
-        })
+        W.button("Instant teleport to area", function() if area then TP.go(area.name, area.pos, nil, "instant") end end)
         W.section("Saved spots")
         W.input("dw_spotname", "Spot name", "")
         W.button("Save spot here", function() TP.saveSpot(store("dw_spotname", "")) end)
@@ -5539,7 +7255,6 @@ do
         local si = W.pick("spot", "Spot", sn)
         local spot = TP.spots[si]
         W.buttons({
-            { "Travel", function() if spot then TP.go(spot.name, spot.pos, nil, "travel") end end },
             { "Instant", function() if spot then TP.go(spot.name, spot.pos, nil, "instant") end end },
             { "Delete", function() if spot then TP.deleteSpot(spot.name) end end },
         })
@@ -5568,6 +7283,30 @@ do
             { "Reset to built-in", function() TT.resetBuild() end },
         })
         W.label(TT.status())
+    end)
+
+    page("AUTO PARRY", function()
+        W.section("Auto parry")
+        W.toggle("dw_ap", "Auto parry", false)
+        W.key("dw_apkey", "Toggle key")
+        W.label("Status: " .. tostring(AP.status), C.cyan)
+        W.label(tostring(AP.worldCount or 0) .. " projectile / effect / sound attacks work on Matcha")
+        W.label(tostring(AP.count or 0) .. " animation attacks wait for the memory scan", C.dim)
+        W.section("Tuning")
+        W.slider("dw_apping", "Press earlier by (your ping)", 0, 250, 0, 5, "ms")
+        W.slider("dw_apdist", "Max distance", 10, 80, 30, 1, "m")
+        W.toggle("dw_apmobs", "Also parry mobs", true)
+        W.toggle("dw_apdodge", "Dodge (Q) when the timing says dodge", true)
+        W.toggle("dw_apblock", "Hold block when the timing says block", true)
+        W.label("Parry = F, dodge = Q, jump = Space (Deepwoken defaults)")
+        W.section("Animation reading (experimental)")
+        W.toggle("dw_apmem", "Memory AP (experimental - all 555 timings)", false)
+        W.label("Status: " .. tostring(APM.status), C.cyan)
+        W.button("WATCH MY ANIMATIONS (8s) - attack while it runs", function() APM.watch() end, true)
+        W.label("Then send dw_apwatch.txt")
+        W.button("AP MEMORY SCAN - walk around while it runs", function() AP.memScan() end, true)
+        W.label("Takes ~30s, then send dw_apmem.txt")
+        W.button("AP test (writes dw_aptest.txt)", function() AP.test() end)
     end)
 
     page("WORLD", function()
